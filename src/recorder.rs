@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -41,6 +41,71 @@ const MAX_RETAINED_BUFFERS: usize = 2;
 const AUDIO_PUMP_INTERVAL: Duration = Duration::from_millis(8);
 const AUDIO_SILENCE_AFTER: Duration = Duration::from_millis(25);
 const AUDIO_BLOCK_ALIGN: usize = 4;
+const TICKS_PER_SECOND: i128 = 10_000_000;
+
+/// Carries the selected monitor's refresh rate from `start_capture` into `CaptureHandler::new`
+/// without altering the public `CaptureFlags` layout.
+static PENDING_PANEL_HZ: AtomicU32 = AtomicU32::new(0);
+
+/// Integer-rational frame pacer driven by WGC `SystemRelativeTime` (100 ns ticks).
+///
+/// On high-refresh panels (e.g. 144 Hz), WGC `MinimumUpdateInterval` rounds requested
+/// intervals up to an integer multiple of vsync periods (quantizing 60 fps -> 48 fps and
+/// 120 fps -> 72 fps). Leaving WGC unthrottled and selecting the closest frame to each
+/// ideal `k / target_fps` slot hits the exact average cadence with minimal judder
+/// (±0.5 vsync), while emitting CFR-aligned timestamps prevents Media Foundation's
+/// zero-order-hold converter from duplicating or dropping boundary frames.
+struct FramePacer {
+    target_fps: u32,
+    panel_hz: u32,
+    half_vsync_ticks: i128,
+    enabled: bool,
+    next_slot: i64,
+}
+
+impl FramePacer {
+    fn new(target_fps: u32, panel_hz: u32) -> Self {
+        let enabled = target_fps > 0 && panel_hz > target_fps;
+        let half_vsync_ticks = if enabled {
+            TICKS_PER_SECOND / (2 * i128::from(panel_hz))
+        } else {
+            0
+        };
+        Self {
+            target_fps,
+            panel_hz,
+            half_vsync_ticks,
+            enabled,
+            next_slot: 0,
+        }
+    }
+
+    /// Returns `Some(output_ts_100ns)` if the frame at pause-adjusted relative time
+    /// `adjusted_ts` (100 ns ticks, `>= 0`) should be encoded, or `None` to skip it.
+    fn accept(&mut self, adjusted_ts: i64) -> Option<i64> {
+        if !self.enabled {
+            return Some(adjusted_ts);
+        }
+        let ts = i128::from(adjusted_ts.max(0));
+        let fps = i128::from(self.target_fps);
+        let nearest_slot = ((ts + self.half_vsync_ticks) * fps / TICKS_PER_SECOND) as i64;
+        if nearest_slot < self.next_slot {
+            return None;
+        }
+        // When jitter pushes two consecutive vsyncs to opposite sides of a slot boundary
+        // (e.g. slot 6 then slot 8, skipping 7), emit `next_slot` (7) instead of leaping ahead
+        // so the stream preserves the full target rate with zero drift. Only fast-forward when
+        // at least one full frame period has genuinely elapsed (idle/static desktop gap).
+        let emit_slot = if nearest_slot >= self.next_slot + 2 {
+            nearest_slot
+        } else {
+            self.next_slot
+        };
+        self.next_slot = emit_slot + 1;
+        let paced_ts = (i128::from(emit_slot) * TICKS_PER_SECOND / fps) as i64;
+        Some(paced_ts)
+    }
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -103,6 +168,8 @@ pub struct Shared {
     pub started_at: Option<Instant>,
     pub last_elapsed: Duration,
     pub output: Option<PathBuf>,
+    pub last_encoded_frames: u64,
+    pub last_dropped_frames: u64,
     pub paused: bool,
     paused_at: Option<Instant>,
     paused_total: Duration,
@@ -119,6 +186,8 @@ impl Shared {
             started_at: None,
             last_elapsed: Duration::ZERO,
             output: None,
+            last_encoded_frames: 0,
+            last_dropped_frames: 0,
             paused: false,
             paused_at: None,
             paused_total: Duration::ZERO,
@@ -631,10 +700,13 @@ pub struct CaptureHandler {
     target_height: u32,
     scaler: Scaler,
     scaler_mode: &'static str,
+    encoder_info: String,
     buffers: BufferPool,
     pool: Option<SurfacePool>,
     captured_frames: u64,
+    paced_skips: u64,
     pool_exhausted_drops: u64,
+    pacer: FramePacer,
     video_epoch: Option<i64>,
     last_video_ts: i64,
     first_frame_ts: Option<i64>,
@@ -654,6 +726,7 @@ impl CaptureHandler {
         let Some(encoder) = self.encoder.take() else {
             return;
         };
+        self.encoder_info = encoder.encoder_info();
         let finalize_started = Instant::now();
         self.stop_audio_pump();
         let failed_before = matches!(lock_shared(&self.shared).phase, Phase::Failed(_));
@@ -671,6 +744,7 @@ impl CaptureHandler {
         let result = encoder.finish();
         let finalize_ended = Instant::now();
         let encoded_frames = self.counters.encoded_frames.load(Ordering::Relaxed);
+        let dropped_frames = self.counters.dropped_frames.load(Ordering::Relaxed);
         let had_frames = encoded_frames > 0;
         let output = self.output.clone();
         if !had_frames || result.is_err() || failed_before {
@@ -679,6 +753,8 @@ impl CaptureHandler {
         {
             let mut shared = lock_shared(&self.shared);
             shared.last_elapsed = final_elapsed;
+            shared.last_encoded_frames = encoded_frames;
+            shared.last_dropped_frames = dropped_frames;
             shared.started_at = None;
             shared.reset_pause_ledger();
             if !matches!(shared.phase, Phase::Failed(_)) {
@@ -739,10 +815,14 @@ impl CaptureHandler {
         pool_slots += scaled_slots;
         pool_skips += scaled_skips;
         let json = format!(
-            "{{\n  \"captured_frames\": {},\n  \"encoded_frames\": {},\n  \"dropped_frames\": {},\n  \"queue_max_depth\": {},\n  \"stop_request_to_capture_joined_ms\": {:.3},\n  \"finalize_ms\": {:.3},\n  \"first_frame_ts\": {},\n  \"last_frame_ts\": {},\n  \"output_path\": \"{}\",\n  \"pool_slots_allocated\": {},\n  \"pool_busy_skips\": {},\n  \"pool_exhausted_drops\": {},\n  \"scaler_mode\": \"{}\",\n  \"audio_chunks_sent\": {},\n  \"audio_dropped_bytes\": {},\n  \"capture_joined_to_finalize_start_ms\": {:.3},\n  \"transcode_finalize_ms\": {:.3},\n  \"video_events\": {},\n  \"audio_events\": {},\n  \"video_in_flight_max\": {},\n  \"audio_in_flight_max\": {},\n  \"video_requests\": {}\n}}\n",
+            "{{\n  \"captured_frames\": {},\n  \"encoded_frames\": {},\n  \"dropped_frames\": {},\n  \"paced_skips\": {},\n  \"panel_hz\": {},\n  \"target_fps\": {},\n  \"encoder_info\": \"{}\",\n  \"queue_max_depth\": {},\n  \"stop_request_to_capture_joined_ms\": {:.3},\n  \"finalize_ms\": {:.3},\n  \"first_frame_ts\": {},\n  \"last_frame_ts\": {},\n  \"output_path\": \"{}\",\n  \"pool_slots_allocated\": {},\n  \"pool_busy_skips\": {},\n  \"pool_exhausted_drops\": {},\n  \"scaler_mode\": \"{}\",\n  \"audio_chunks_sent\": {},\n  \"audio_dropped_bytes\": {},\n  \"capture_joined_to_finalize_start_ms\": {:.3},\n  \"transcode_finalize_ms\": {:.3},\n  \"video_events\": {},\n  \"audio_events\": {},\n  \"video_in_flight_max\": {},\n  \"audio_in_flight_max\": {},\n  \"video_requests\": {}\n}}\n",
             self.captured_frames,
             self.counters.encoded_frames.load(Ordering::Relaxed),
             self.counters.dropped_frames.load(Ordering::Relaxed),
+            self.paced_skips,
+            self.pacer.panel_hz,
+            self.pacer.target_fps,
+            escape_json(&self.encoder_info),
             self.counters.queue_max_depth.load(Ordering::Relaxed),
             stop_to_joined_ms,
             finalize_ms,
@@ -960,6 +1040,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             None
         };
 
+        let panel_hz = PENDING_PANEL_HZ.swap(0, Ordering::AcqRel);
         Ok(Self {
             encoder: Some(encoder),
             counters,
@@ -975,10 +1056,13 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             target_height: flags.height,
             scaler: Scaler::new(),
             scaler_mode: "native",
+            encoder_info: String::new(),
             buffers: BufferPool::new(),
             pool: None,
             captured_frames: 0,
+            paced_skips: 0,
             pool_exhausted_drops: 0,
+            pacer: FramePacer::new(flags.fps, panel_hz),
             video_epoch: None,
             last_video_ts: -1,
             first_frame_ts: None,
@@ -992,6 +1076,8 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         shared.phase = Phase::Recording;
         shared.started_at = Some(Instant::now());
         shared.last_elapsed = Duration::ZERO;
+        shared.last_encoded_frames = 0;
+        shared.last_dropped_frames = 0;
         shared.output = Some(self.output.clone());
         shared.reset_pause_ledger();
         shared.cancel_requested = false;
@@ -1004,6 +1090,18 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         _capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         if self.halt.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // Let the direct IMFSinkWriter backend finish device-manager setup and BeginWriting()
+        // before anchoring the timeline, starting audio, or leasing SurfacePool slots.
+        if let Some(encoder) = self.encoder.as_mut()
+            && !encoder.is_ready()
+        {
+            if let Err(err) = encoder.warm_up_with_frame(frame) {
+                let message = err.to_string();
+                let _ = self.fail_frame(message);
+                return Err(err.into());
+            }
             return Ok(());
         }
         let raw_timestamp = match frame.timestamp() {
@@ -1029,9 +1127,14 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
                 epoch
             }
         };
-        let mut timestamp = raw_timestamp
+        let adjusted_ts = raw_timestamp
             .saturating_sub(paused_overlap)
-            .saturating_sub(epoch);
+            .saturating_sub(epoch)
+            .max(0);
+        let Some(mut timestamp) = self.pacer.accept(adjusted_ts) else {
+            self.paced_skips += 1;
+            return Ok(());
+        };
         if timestamp <= self.last_video_ts {
             timestamp = self.last_video_ts.saturating_add(1);
         }
@@ -1066,7 +1169,21 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
 }
 
 pub fn start_capture(monitor: Monitor, flags: CaptureFlags) -> Result<Control, String> {
-    let interval = Duration::from_nanos(1_000_000_000 / flags.fps.max(1) as u64);
+    let panel_hz = monitor.refresh_rate().unwrap_or(0);
+    PENDING_PANEL_HZ.store(panel_hz, Ordering::Release);
+    let min_interval = if panel_hz > 1 {
+        // Windows 11 leaves `MinUpdateInterval` defaulted to ~16.67 ms (60 Hz), which rounds
+        // up to 3x vsync (48.0 Hz) on a 144 Hz panel. Request 0.75x panel vsync (nonzero so
+        // WinRT never interprets 0 as "default", and below 1x vsync so jitter never skips a
+        // frame to 2x vsync) and let `FramePacer` select the exact target cadence.
+        let vsync_ns = 1_000_000_000u64 / u64::from(panel_hz);
+        let interval_ns = vsync_ns.saturating_sub(vsync_ns / 4).max(1);
+        MinimumUpdateIntervalSettings::Custom(Duration::from_nanos(interval_ns))
+    } else {
+        MinimumUpdateIntervalSettings::Custom(Duration::from_nanos(
+            1_000_000_000 / flags.fps.max(1) as u64,
+        ))
+    };
     let cursor = if flags.show_cursor {
         CursorCaptureSettings::WithCursor
     } else {
@@ -1077,7 +1194,7 @@ pub fn start_capture(monitor: Monitor, flags: CaptureFlags) -> Result<Control, S
         cursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(interval),
+        min_interval,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         flags,
@@ -1122,4 +1239,89 @@ pub fn stop_capture(control: Control, shared: Arc<Mutex<Shared>>) {
 
 pub fn stop_capture_blocking(control: Control, shared: Arc<Mutex<Shared>>) {
     stop_and_finalize(control, shared);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FramePacer, TICKS_PER_SECOND};
+
+    fn simulate_vsyncs(panel_hz: f64, target_fps: u32, seconds: u32, jitter_ticks: &[i64]) -> (Vec<i64>, Vec<i64>) {
+        let mut pacer = FramePacer::new(target_fps, panel_hz.round() as u32);
+        let total = (panel_hz * seconds as f64).round() as usize;
+        let mut accepted_in = Vec::new();
+        let mut accepted_out = Vec::new();
+        for i in 0..total {
+            let base = ((i as f64) * (TICKS_PER_SECOND as f64) / panel_hz).round() as i64;
+            let jitter = if jitter_ticks.is_empty() { 0 } else { jitter_ticks[i % jitter_ticks.len()] };
+            let ts = (base + jitter).max(0);
+            if let Some(out) = pacer.accept(ts) {
+                accepted_in.push(ts);
+                accepted_out.push(out);
+            }
+        }
+        (accepted_in, accepted_out)
+    }
+
+    #[test]
+    fn pacer_hits_exact_target_rates_on_144hz() {
+        for &target in &[30u32, 60, 120, 144] {
+            let (accepted_in, accepted_out) = simulate_vsyncs(144.0, target, 5, &[]);
+            assert_eq!(accepted_out.len(), (target * 5) as usize, "target {target} fps on 144 Hz");
+            for pair in accepted_out.windows(2) {
+                assert!(pair[1] > pair[0], "timestamps must be strictly monotonic at {target} fps");
+            }
+            if target < 144 {
+                let half_vsync = (TICKS_PER_SECOND / (2 * 144)) as i64;
+                for (&inp, &out) in accepted_in.iter().zip(accepted_out.iter()) {
+                    assert!(
+                        (inp - out).abs() <= half_vsync + 1,
+                        "target {target} fps: |{inp} - {out}| exceeds half-vsync ({half_vsync})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pacer_handles_jitter_and_fractional_refresh() {
+        let jitter = [0, 8_000, -7_500, 4_000, -9_000, 11_000, -5_000];
+        for &target in &[30u32, 60, 120] {
+            let (_, accepted_out) = simulate_vsyncs(144.0, target, 10, &jitter);
+            let expected = (target * 10) as i64;
+            let got = accepted_out.len() as i64;
+            assert!((got - expected).abs() <= 1, "target {target} fps with jitter: got {got}, expected {expected}");
+            for pair in accepted_out.windows(2) {
+                assert!(pair[1] > pair[0]);
+            }
+        }
+        // 143.98 Hz -> 144 fps and 59.94 Hz -> 60 fps must never drop frames.
+        let (_, out_144) = simulate_vsyncs(143.98, 144, 5, &[]);
+        assert_eq!(out_144.len(), (143.98_f64 * 5.0).round() as usize);
+        let (_, out_60) = simulate_vsyncs(59.94, 60, 5, &[]);
+        assert_eq!(out_60.len(), (59.94_f64 * 5.0).round() as usize);
+    }
+
+    #[test]
+    fn pacer_snaps_after_idle_gap_and_unknown_refresh() {
+        let mut pacer = FramePacer::new(60, 144);
+        assert_eq!(pacer.accept(0), Some(0));
+        assert_eq!(pacer.accept(69_444), None);
+        // 0.5 s idle gap: next frame snaps to slot 30 (500 ms), no burst catch-up.
+        assert_eq!(pacer.accept(5_000_000), Some(5_000_000));
+        assert_eq!(pacer.accept(5_069_444), None);
+        // Unknown refresh rate passes through monotonically without skipping.
+        let mut unknown = FramePacer::new(60, 0);
+        assert_eq!(unknown.accept(0), Some(0));
+        assert_eq!(unknown.accept(10_000), Some(10_000));
+    }
+
+    #[test]
+    fn pacer_handles_240hz_and_60hz_panels() {
+        let (_, out_240_60) = simulate_vsyncs(240.0, 60, 5, &[]);
+        assert_eq!(out_240_60.len(), 300);
+        let (_, out_240_120) = simulate_vsyncs(240.0, 120, 5, &[]);
+        assert_eq!(out_240_120.len(), 600);
+        let (_, out_60_30) = simulate_vsyncs(60.0, 30, 5, &[]);
+        assert_eq!(out_60_30.len(), 150);
+    }
 }

@@ -73,8 +73,8 @@ use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISu
 
 /// Maximum texture dimension accepted by D3D11 feature level 11.
 const MAX_DIMENSION: u32 = 16384;
-/// Number of cached (texture, view) pairs per direction.
-const VIEW_CACHE_CAP: usize = 8;
+/// Number of cached (texture, view) pairs for source SRVs (destination RTVs are never cached).
+const VIEW_CACHE_CAP: usize = 4;
 
 /// Format of the intermediate (horizontal pass) render target.
 ///
@@ -272,7 +272,8 @@ impl GpuScaler {
         } else {
             let filter_scale = scale_x.max(1.0).max(scale_y.max(1.0));
             // fast_image_resize: radius = 2 * filter_scale, window = 2 * ceil(radius) + 1.
-            let max_taps = 2 * (2.0 * filter_scale).ceil() as u32 + 1;
+            // Add +2 headroom so 1-ULP rounding of `2.0 / invFS` in HLSL cannot clip the last tap.
+            let max_taps = 2 * (2.0 * filter_scale).ceil() as u32 + 3;
             Mode::TwoPassAdaptive { max_taps }
         };
         scaler.mode = mode;
