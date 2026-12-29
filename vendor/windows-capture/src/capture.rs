@@ -120,8 +120,8 @@ impl<T: GraphicsCaptureApiHandler + Send + 'static, E> CaptureControl<T, E> {
     /// Gets the join handle for the capture thread.
     #[inline]
     #[must_use]
-    pub fn into_thread_handle(self) -> JoinHandle<Result<(), GraphicsCaptureApiError<E>>> {
-        self.thread_handle.unwrap()
+    pub fn into_thread_handle(mut self) -> JoinHandle<Result<(), GraphicsCaptureApiError<E>>> {
+        self.thread_handle.take().expect("thread handle already taken")
     }
 
     /// Gets the halt handle used to pause the capture thread.
@@ -211,6 +211,19 @@ impl<T: GraphicsCaptureApiHandler + Send + 'static, E> CaptureControl<T, E> {
     }
 }
 
+impl<T: GraphicsCaptureApiHandler + Send + 'static, E> Drop for CaptureControl<T, E> {
+    fn drop(&mut self) {
+        if let Some(thread_handle) = self.thread_handle.take() {
+            self.halt_handle.store(true, atomic::Ordering::Relaxed);
+            let handle = HANDLE(thread_handle.as_raw_handle());
+            let thread_id = unsafe { GetThreadId(handle) };
+            if thread_id != 0 && !thread_handle.is_finished() {
+                let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default()) };
+            }
+        }
+    }
+}
+
 #[derive(thiserror::Error, Eq, PartialEq, Clone, Debug)]
 /// Errors that can occur while initializing and running the Windows Graphics Capture pipeline.
 pub enum GraphicsCaptureApiError<E> {
@@ -273,6 +286,8 @@ pub struct Context<Flags> {
     pub device: ID3D11Device,
     /// The Direct3D device context.
     pub device_context: ID3D11DeviceContext,
+    /// Shared halt flag: set to `true` to stop frame delivery immediately.
+    pub halt_handle: Arc<AtomicBool>,
 }
 
 /// Trait implemented by types that handle graphics capture events.
@@ -310,9 +325,14 @@ pub trait GraphicsCaptureApiHandler: Sized {
 
         // Start capture
         let result = Arc::new(Mutex::new(None));
+        let halt = Arc::new(AtomicBool::new(false));
 
-        let ctx =
-            Context { flags: settings.flags, device: d3d_device.clone(), device_context: d3d_device_context.clone() };
+        let ctx = Context {
+            flags: settings.flags,
+            device: d3d_device.clone(),
+            device_context: d3d_device_context.clone(),
+            halt_handle: halt.clone(),
+        };
 
         let callback = Arc::new(Mutex::new(Self::new(ctx).map_err(GraphicsCaptureApiError::NewHandlerError)?));
 
@@ -327,6 +347,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
             settings.minimum_update_interval_settings,
             settings.dirty_region_settings,
             settings.color_format,
+            halt,
             thread_id,
             result.clone(),
         )
@@ -392,11 +413,13 @@ pub trait GraphicsCaptureApiHandler: Sized {
 
             // Start capture
             let result = Arc::new(Mutex::new(None));
+            let halt = Arc::new(AtomicBool::new(false));
 
             let ctx = Context {
                 flags: settings.flags,
                 device: d3d_device.clone(),
                 device_context: d3d_device_context.clone(),
+                halt_handle: halt.clone(),
             };
 
             let callback = Arc::new(Mutex::new(Self::new(ctx).map_err(GraphicsCaptureApiError::NewHandlerError)?));
@@ -412,6 +435,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
                 settings.minimum_update_interval_settings,
                 settings.dirty_region_settings,
                 settings.color_format,
+                halt,
                 thread_id,
                 result.clone(),
             )

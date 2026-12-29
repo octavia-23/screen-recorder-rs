@@ -189,6 +189,8 @@ pub mod monitor;
 /// Contains the [`crate::settings::Settings`] struct and related types for configuring capture
 /// settings.
 pub mod settings;
+/// Contains a reusable Direct3D 11 texture pool and staging helpers for zero-copy encoding.
+pub mod surface_pool;
 /// Contains functionality for working with windows and capturing specific windows:
 /// [`crate::window::Window`].
 pub mod window;
