@@ -13,17 +13,17 @@ import psutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJ = os.path.dirname(HERE)
 BENCH = os.path.join(PROJ, "bench")
-WORK = r"C:\Users\aksha\.capy\work\recorder-perf"
+WORK = os.environ.get("RECORDER_VERIFY_WORK", os.path.join(HERE, "results", "work"))
 SCRATCH = os.path.join(WORK, "verify-scratch")
 RESULTS_DIR = os.path.join(HERE, "results")
 RECORDINGS_DIR = os.path.join(WORK, "verify-recordings")
-ARTIFACTS = r"C:\Users\aksha\.capy\artifacts\captain-recorder\handoffs\recorder-perf\verify"
+ARTIFACTS = os.path.join(WORK, "artifacts")
 
-EXE_V1 = os.path.join(WORK, "candidates", "ScreenRecorder-v1.exe")
-DESKTOP_EXE = r"C:\Users\aksha\Desktop\screen-recorder-qwen4-test\ScreenRecorder.exe"
-V1_SHA256 = "41bd4d32429c62ff81eb113c4a0767757119dd6cedfa76e382ab8e7c5587f76f"
-OUTPUT_DIR = r"C:\Users\aksha\Videos\Recorder"
-SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", r"C:\Users\aksha\AppData\Roaming"), "Recorder", "settings.ini")
+EXE_V1 = os.environ.get("RECORDER_TEST_EXE", os.path.join(PROJ, "target", "release", "screen_recorder.exe"))
+DESKTOP_EXE = os.environ.get("RECORDER_DESKTOP_EXE", EXE_V1)
+V1_SHA256 = os.environ.get("RECORDER_EXPECTED_SHA256", "")
+OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "Videos", "Recorder")
+SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Roaming")), "Recorder", "settings.ini")
 ORIG_SETTINGS_BACKUP = os.path.join(RESULTS_DIR, "settings_backup_orig.ini")
 
 sys.path.insert(0, BENCH)

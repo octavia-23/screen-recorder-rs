@@ -1,8 +1,8 @@
 # Recorder bench harness
 
 One command runs a full, configured recording session against a given exe and writes JSON.
-Only `bench/**` is touched in the project; recordings are moved out of the owner's
-`C:\Users\aksha\Videos\Recorder` into `C:\Users\aksha\.capy\work\recorder-perf\bench-recordings\<run>\`.
+Only `bench/**` is touched in the project; recordings are moved out of `%USERPROFILE%\Videos\Recorder`
+into `bench/results/recordings/<run>/` (override with `--recordings-dir`).
 
 ## Files
 
@@ -20,7 +20,7 @@ Only `bench/**` is touched in the project; recordings are moved out of the owner
 Quiet desktop baseline (1080p / 144 / H264 / 25 Mbps / cursor / system audio / no mic, 20 s):
 
 ```
-python bench/measure.py --exe C:/Users/aksha/.capy/work/recorder-perf/baseline/ScreenRecorder-baseline.exe \
+python bench/measure.py --exe ./target/release/screen_recorder.exe \
     --run baseline-01 --duration 20 --resolution 1080p --fps 144 --bitrate 25 --codec H264 \
     --cursor true --system-audio true --microphone false --saved-timeout 180
 ```
@@ -29,7 +29,7 @@ High-motion stress scenario (borderless 1920x1080 looping testsrc2 60 fps clip v
 memory guard 7000 MB; expects GB-scale RAM on the pre-optimization build):
 
 ```
-python bench/measure.py --exe C:/Users/aksha/.capy/work/recorder-perf/baseline/ScreenRecorder-baseline.exe \
+python bench/measure.py --exe ./target/release/screen_recorder.exe \
     --run stress-01 --duration 30 --resolution 1080p --fps 144 --bitrate 25 --codec H264 \
     --cursor true --system-audio true --microphone false --stress --saved-timeout 120 --max-app-ws-mb 7000
 ```
@@ -42,7 +42,7 @@ Options worth knowing: `--no-clock` (skip the clock window, overrun not measurab
 `--file-appear-timeout`, `--start-timeout`, `--max-app-ws-mb` (default 8000), `--stress-clip`.
 On failure, the settings backup is still restored and the run's own new recording is moved out of the
 owner folder. Existing recordings are never touched (new files are matched against a pre-launch snapshot
-of `C:\Users\aksha\Videos\Recorder`).
+of `%USERPROFILE%\Videos\Recorder`).
 
 ## What is measured
 
