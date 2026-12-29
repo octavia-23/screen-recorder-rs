@@ -175,6 +175,27 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+fn format_output_summary(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_mbps: u32,
+    codec: Codec,
+) -> (String, u32) {
+    let pixels_per_sec = (width as f64) * (height as f64) * (fps.max(1) as f64);
+    if pixels_per_sec <= 0.0 {
+        return (format!("{} × {}", width, height), MUTED);
+    }
+    let bppf = (bitrate_mbps as f64 * 1_000_000.0) / pixels_per_sec;
+    let starved = if codec == Codec::Hevc {
+        bppf < 0.06
+    } else {
+        bppf < 0.10
+    };
+    let color = if starved { AMBER } else { MUTED };
+    (format!("{} × {}  ·  {:.2} bppf", width, height, bppf), color)
+}
+
 #[repr(C)]
 struct WinSystemTime {
     year: u16,
@@ -473,6 +494,7 @@ struct RecorderApp {
     hotkey_f10: bool,
     pending_stop: bool,
     recent: Vec<RecentFile>,
+    recent_refreshed_for: Option<PathBuf>,
 }
 
 impl RecorderApp {
@@ -521,6 +543,7 @@ impl RecorderApp {
             hotkey_f10: hotkeys.pause,
             pending_stop: false,
             recent,
+            recent_refreshed_for: None,
         };
 
         cx.spawn(async move |this, cx| {
@@ -669,12 +692,33 @@ impl RecorderApp {
             }
         }
 
-        let saved = matches!(&self.shared.lock().unwrap().phase, Phase::Saved(_));
-        if saved {
-            let fresh = list_recent(&self.output_dir);
-            if !recent_matches(&fresh, &self.recent) {
-                self.recent = fresh;
-                changed = true;
+        let saved_path = match &self.shared.lock().unwrap().phase {
+            Phase::Saved(path) => Some(path.clone()),
+            _ => None,
+        };
+        match saved_path {
+            Some(path) => {
+                if self.recent_refreshed_for.as_ref() != Some(&path) {
+                    let fresh = list_recent(&self.output_dir);
+                    if !recent_matches(&fresh, &self.recent) {
+                        self.recent = fresh;
+                        changed = true;
+                    }
+                    let found = path
+                        .file_name()
+                        .map(|name| {
+                            self.recent
+                                .iter()
+                                .any(|file| file.name == name.to_string_lossy())
+                        })
+                        .unwrap_or(true);
+                    if found {
+                        self.recent_refreshed_for = Some(path);
+                    }
+                }
+            }
+            None => {
+                self.recent_refreshed_for = None;
             }
         }
 
@@ -1071,9 +1115,14 @@ impl RecorderApp {
 
 impl Render for RecorderApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (phase, elapsed, paused) = {
+        let (phase, elapsed, paused, last_dropped) = {
             let shared = self.shared.lock().unwrap();
-            (shared.phase.clone(), shared.elapsed(), shared.paused)
+            (
+                shared.phase.clone(),
+                shared.elapsed(),
+                shared.paused,
+                shared.last_dropped_frames,
+            )
         };
         let counting = self.countdown_started.is_some();
         let countdown_remaining = self.countdown_remaining();
@@ -1119,12 +1168,13 @@ impl Render for RecorderApp {
                     (
                         if paused { AMBER } else { ACCENT },
                         format!(
-                            "{} Display {}  —  {} × {}  ·  {} fps",
+                            "{} Display {}  —  {} × {}  ·  {} fps  ·  {} Mbps",
                             label,
                             self.selected + 1,
                             output_w,
                             output_h,
-                            self.fps
+                            self.fps,
+                            self.bitrate
                         ),
                         INK_SOFT,
                     )
@@ -1135,7 +1185,12 @@ impl Render for RecorderApp {
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "recording".into());
-                    (GREEN, format!("Saved  —  {}", name), INK_SOFT)
+                    let text = if last_dropped > 0 {
+                        format!("Saved  —  {}  ·  {} dropped", name, last_dropped)
+                    } else {
+                        format!("Saved  —  {}", name)
+                    };
+                    (GREEN, text, INK_SOFT)
                 }
                 Phase::Failed(message) => (ACCENT, message.clone(), ACCENT),
             }
@@ -1441,11 +1496,11 @@ impl Render for RecorderApp {
                     .child("Microphone"),
             );
 
-        let output_size_text = if self.displays.is_empty() {
-            "—".to_string()
+        let (output_size_text, output_size_color) = if self.displays.is_empty() {
+            ("—".to_string(), MUTED)
         } else {
             let (width, height) = self.resolution.target(display);
-            format!("{} × {}", width, height)
+            format_output_summary(width, height, self.fps, self.bitrate, self.codec)
         };
 
         let settings = div()
@@ -1481,7 +1536,7 @@ impl Render for RecorderApp {
                                         div()
                                             .font_family("Consolas")
                                             .text_size(px(10.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(output_size_color))
                                             .child(output_size_text),
                                     ),
                             )
