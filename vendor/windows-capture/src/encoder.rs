@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
-use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Foundation::{PropertyValue, TimeSpan, TypedEventHandler};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
 use windows::Media::Core::{
@@ -15,22 +15,46 @@ use windows::Media::Core::{
     MediaStreamSourceSampleRequestedEventArgs, MediaStreamSourceStartingEventArgs, VideoStreamDescriptor,
 };
 use windows::Media::MediaProperties::{
-    AudioEncodingProperties, ContainerEncodingProperties, MediaEncodingProfile, MediaEncodingSubtypes,
-    VideoEncodingProperties,
+    AudioEncodingProperties, ContainerEncodingProperties, H264ProfileIds, HevcProfileIds, MediaEncodingProfile,
+    MediaEncodingSubtypes, VideoEncodingProperties,
 };
 use windows::Media::Transcoding::MediaTranscoder;
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Storage::Streams::{DataReader, IRandomAccessStream, InMemoryRandomAccessStream};
 use windows::Storage::{FileAccessMode, StorageFile};
 use windows::System::Threading::{ThreadPool, WorkItemHandler, WorkItemOptions, WorkItemPriority};
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    ID3D11Device, ID3D11RenderTargetView, ID3D11Texture2D,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
-use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
-use windows::core::{HSTRING, Interface};
+use windows::Win32::Media::MediaFoundation::{
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
+    IMFMediaType, IMFSample, IMFSinkWriter, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_CHROMA_SITING,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER,
+    MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
+    MFShutdown, MFStartup, MFVideoChromaSubsampling_MPEG2, MFVideoFormat_ARGB32, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High,
+    eAVEncH265VProfile_Main_420_8,
+};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11SurfaceFromDXGISurface, IDirect3DDxgiInterfaceAccess,
+};
+use windows::core::{GUID, HSTRING, Interface};
 
 use crate::d3d11::SendDirectX;
 use crate::frame::Frame;
@@ -157,6 +181,57 @@ impl QueuedVideo {
     }
 }
 
+struct WriterSignal {
+    pending: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WriterSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { pending: Mutex::new(false), cv: Condvar::new() })
+    }
+
+    fn notify(&self) {
+        *self.pending.lock() = true;
+        self.cv.notify_one();
+    }
+}
+
+struct WarmupSlot {
+    device: Mutex<Option<SendDirectX<ID3D11Device>>>,
+    submitted: AtomicBool,
+    ready: AtomicBool,
+}
+
+impl WarmupSlot {
+    fn new(initially_ready: bool) -> Arc<Self> {
+        Arc::new(Self {
+            device: Mutex::new(None),
+            submitted: AtomicBool::new(initially_ready),
+            ready: AtomicBool::new(initially_ready),
+        })
+    }
+
+    fn submit_device(&self, device: ID3D11Device, signal: &WriterSignal) {
+        if !self.submitted.swap(true, Ordering::AcqRel) {
+            *self.device.lock() = Some(SendDirectX::new(device));
+            signal.notify();
+        }
+    }
+
+    fn take_device(&self) -> Option<ID3D11Device> {
+        self.device.lock().take().map(|d| d.0)
+    }
+
+    fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+}
+
 struct VideoQueueState {
     frames: VecDeque<QueuedVideo>,
     closed: bool,
@@ -165,16 +240,18 @@ struct VideoQueueState {
 struct VideoQueue {
     state: Mutex<VideoQueueState>,
     cv: Condvar,
+    signal: Option<Arc<WriterSignal>>,
     capacity: usize,
     counters: Arc<EncoderCounters>,
 }
 
 impl VideoQueue {
-    fn new(capacity: usize, counters: Arc<EncoderCounters>) -> Self {
+    fn new(capacity: usize, counters: Arc<EncoderCounters>, signal: Option<Arc<WriterSignal>>) -> Self {
         let capacity = capacity.max(1);
         Self {
             state: Mutex::new(VideoQueueState { frames: VecDeque::with_capacity(capacity), closed: false }),
             cv: Condvar::new(),
+            signal,
             capacity,
             counters,
         }
@@ -202,6 +279,9 @@ impl VideoQueue {
             evicted.discard();
         }
         self.cv.notify_one();
+        if let Some(signal) = &self.signal {
+            signal.notify();
+        }
     }
 
     fn pop_blocking(&self) -> Option<QueuedVideo> {
@@ -217,13 +297,24 @@ impl VideoQueue {
         }
     }
 
+    fn try_pop(&self) -> Option<QueuedVideo> {
+        self.state.lock().frames.pop_front()
+    }
+
+    fn peek_ts(&self) -> (Option<i64>, bool) {
+        let state = self.state.lock();
+        (state.frames.front().map(|f| f.timestamp.Duration), state.closed)
+    }
+
     fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
         drop(state);
         self.cv.notify_all();
+        if let Some(signal) = &self.signal {
+            signal.notify();
+        }
     }
-
 }
 
 struct AudioQueueState {
@@ -235,14 +326,16 @@ struct AudioQueueState {
 struct AudioQueue {
     state: Mutex<AudioQueueState>,
     cv: Condvar,
+    signal: Option<Arc<WriterSignal>>,
     counters: Arc<EncoderCounters>,
 }
 
 impl AudioQueue {
-    fn new(counters: Arc<EncoderCounters>) -> Self {
+    fn new(counters: Arc<EncoderCounters>, signal: Option<Arc<WriterSignal>>) -> Self {
         Self {
             state: Mutex::new(AudioQueueState { chunks: VecDeque::new(), bytes: 0, closed: false }),
             cv: Condvar::new(),
+            signal,
             counters,
         }
     }
@@ -298,6 +391,9 @@ impl AudioQueue {
             self.counters.audio_dropped_bytes.fetch_add(dropped, Ordering::Relaxed);
         }
         self.cv.notify_one();
+        if let Some(signal) = &self.signal {
+            signal.notify();
+        }
     }
 
     fn pop_blocking(&self) -> Option<(Vec<u8>, TimeSpan)> {
@@ -314,11 +410,28 @@ impl AudioQueue {
         }
     }
 
+    fn try_pop(&self) -> Option<(Vec<u8>, TimeSpan)> {
+        let mut state = self.state.lock();
+        let chunk = state.chunks.pop_front();
+        if let Some((ref bytes, _)) = chunk {
+            state.bytes -= bytes.len();
+        }
+        chunk
+    }
+
+    fn peek_ts(&self) -> (Option<i64>, bool) {
+        let state = self.state.lock();
+        (state.chunks.front().map(|(_, ts)| ts.Duration), state.closed)
+    }
+
     fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
         drop(state);
         self.cv.notify_all();
+        if let Some(signal) = &self.signal {
+            signal.notify();
+        }
     }
 }
 
@@ -617,6 +730,56 @@ pub struct VideoSettingsBuilder {
     disabled: bool,
 }
 
+#[derive(Clone, Copy)]
+struct RawVideoConfig {
+    sub_type: VideoSettingsSubType,
+    bitrate: u32,
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    pixel_aspect_ratio: (u32, u32),
+    disabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RawAudioConfig {
+    bitrate: u32,
+    channel_count: u32,
+    sample_rate: u32,
+    bit_per_sample: u32,
+    sub_type: AudioSettingsSubType,
+    disabled: bool,
+}
+
+fn set_prop_u32(props: &windows::Media::MediaProperties::MediaPropertySet, key: GUID, value: u32) {
+    if let Ok(val) = PropertyValue::CreateUInt32(value) {
+        let _ = props.Insert(key, &val);
+    }
+}
+
+fn apply_bt709_output_tags(properties: &VideoEncodingProperties, frame_rate: u32) {
+    if let Ok(props) = properties.Properties() {
+        set_prop_u32(&props, MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        set_prop_u32(&props, MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        set_prop_u32(&props, MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        set_prop_u32(&props, MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        set_prop_u32(&props, MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        set_prop_u32(&props, MF_MT_VIDEO_CHROMA_SITING, MFVideoChromaSubsampling_MPEG2.0 as u32);
+        let gop = frame_rate.max(1).saturating_mul(2).clamp(1, 600);
+        set_prop_u32(&props, MF_MT_MAX_KEYFRAME_SPACING, gop);
+    }
+}
+
+fn apply_bt709_input_tags(properties: &VideoEncodingProperties) {
+    if let Ok(props) = properties.Properties() {
+        set_prop_u32(&props, MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        set_prop_u32(&props, MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        set_prop_u32(&props, MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        set_prop_u32(&props, MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        set_prop_u32(&props, MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+    }
+}
+
 impl VideoSettingsBuilder {
     /// Constructs a new [`VideoSettingsBuilder`] with required geometry.
     ///
@@ -681,9 +844,36 @@ impl VideoSettingsBuilder {
         self
     }
 
+    const fn raw_config(&self) -> RawVideoConfig {
+        RawVideoConfig {
+            sub_type: self.sub_type,
+            bitrate: self.bitrate,
+            width: self.width,
+            height: self.height,
+            frame_rate: self.frame_rate,
+            pixel_aspect_ratio: self.pixel_aspect_ratio,
+            disabled: self.disabled,
+        }
+    }
+
     fn build(self) -> Result<(VideoEncodingProperties, bool), VideoEncoderError> {
         let properties = VideoEncodingProperties::new()?;
         properties.SetSubtype(&self.sub_type.to_hstring())?;
+        match self.sub_type {
+            VideoSettingsSubType::H264 | VideoSettingsSubType::H264ES => {
+                if let Ok(high) = H264ProfileIds::High() {
+                    let _ = properties.SetProfileId(high);
+                }
+                apply_bt709_output_tags(&properties, self.frame_rate);
+            }
+            VideoSettingsSubType::HEVC | VideoSettingsSubType::HEVCES => {
+                if let Ok(main) = HevcProfileIds::MainChromaSubsampling420BitDepth8() {
+                    let _ = properties.SetProfileId(main);
+                }
+                apply_bt709_output_tags(&properties, self.frame_rate);
+            }
+            _ => {}
+        }
         properties.SetBitrate(self.bitrate)?;
         properties.SetWidth(self.width)?;
         properties.SetHeight(self.height)?;
@@ -754,6 +944,17 @@ impl AudioSettingsBuilder {
     pub const fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
+    }
+
+    const fn raw_config(&self) -> RawAudioConfig {
+        RawAudioConfig {
+            bitrate: self.bitrate,
+            channel_count: self.channel_count,
+            sample_rate: self.sample_rate,
+            bit_per_sample: self.bit_per_sample,
+            sub_type: self.sub_type,
+            disabled: self.disabled,
+        }
     }
 
     fn build(self) -> Result<(AudioEncodingProperties, bool), VideoEncoderError> {
@@ -1046,12 +1247,19 @@ pub struct VideoEncoder {
     audio_sender: AudioSender,
     counters: Arc<EncoderCounters>,
 
-    // MSS event tokens
+    // MSS event tokens (populated only when using the MediaTranscoder fallback/stream path)
     sample_requested: i64,
-    media_stream_source: MediaStreamSource,
+    media_stream_source: Option<MediaStreamSource>,
     starting: i64,
 
-    // Transcode worker
+    // Active backend description (updated once writer/transcoder initializes)
+    encoder_info: Arc<Mutex<String>>,
+
+    // SinkWriter cold-start warmup gate (always ready for MediaTranscoder)
+    writer_signal: Option<Arc<WriterSignal>>,
+    warmup: Arc<WarmupSlot>,
+
+    // Encode/transcode worker
     transcode_thread: Option<JoinHandle<()>>,
     transcode_result: Arc<Mutex<Option<Result<(), String>>>>,
     transcode_done: Arc<(Mutex<bool>, Condvar)>,
@@ -1277,6 +1485,13 @@ impl VideoEncoder {
     }
 
     /// Constructs a new `VideoEncoder` that writes to a file path.
+    ///
+    /// For MP4 files with H.264/HEVC video (and optional AAC audio), this uses a direct Media
+    /// Foundation `IMFSinkWriter` + `IMFDXGIDeviceManager` + `ICodecAPI` pipeline with explicit
+    /// BT.709 color tags, High profile (H.264), CABAC, PeakConstrainedVBR, 2-second GOP, and
+    /// B-frames, eliminating `MediaStreamSource` / ThreadPool churn while preserving bounded
+    /// queues and zero-copy `SurfacePool` semantics. Other formats use the upgraded
+    /// `MediaTranscoder` path.
     #[inline]
     pub fn new<P: AsRef<Path>>(
         video_settings: VideoSettingsBuilder,
@@ -1285,8 +1500,156 @@ impl VideoEncoder {
         path: P,
     ) -> Result<Self, VideoEncoderError> {
         let path = path.as_ref();
+        let raw_video = video_settings.raw_config();
+        let raw_audio = audio_settings.raw_config();
+        let use_sink_writer = !raw_video.disabled
+            && container_settings.sub_type == ContainerSettingsSubType::MPEG4
+            && matches!(raw_video.sub_type, VideoSettingsSubType::H264 | VideoSettingsSubType::HEVC)
+            && (raw_audio.disabled || raw_audio.sub_type == AudioSettingsSubType::AAC);
+
+        if use_sink_writer {
+            return Self::new_sink_writer(raw_video, raw_audio, path);
+        }
+
+        Self::new_transcoder(video_settings, audio_settings, container_settings, path)
+    }
+
+    fn new_sink_writer(
+        raw_video: RawVideoConfig,
+        raw_audio: RawAudioConfig,
+        path: &Path,
+    ) -> Result<Self, VideoEncoderError> {
+        let cleanup_path = path.to_path_buf();
+        File::create(path)?;
+        let canonical = fs::canonicalize(path)?.to_string_lossy().into_owned();
+        let output_path = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical).to_string();
+
+        let target_width = raw_video.width;
+        let target_height = raw_video.height;
+        let target_color_format = ColorFormat::Bgra8;
+
+        let audio_sr = raw_audio.sample_rate.max(1);
+        let audio_ch = raw_audio.channel_count.max(1);
+        let audio_bps = raw_audio.bit_per_sample.max(8);
+        let audio_block_align = ((audio_bps / 8) * audio_ch).max(1);
+
+        let signal = WriterSignal::new();
+        let warmup = WarmupSlot::new(false);
+        let counters = Arc::new(EncoderCounters::default());
+        let frame_bytes = u64::from(target_width) * u64::from(target_height) * 4;
+        let video_capacity = if frame_bytes > VIDEO_FRAME_LARGE_BYTES {
+            VIDEO_QUEUE_CAPACITY_LARGE
+        } else {
+            VIDEO_QUEUE_CAPACITY_SMALL
+        };
+        let video_queue = Arc::new(VideoQueue::new(video_capacity, counters.clone(), Some(signal.clone())));
+        let audio_queue = Arc::new(AudioQueue::new(counters.clone(), Some(signal.clone())));
+        let audio_sender = AudioSender {
+            queue: audio_queue.clone(),
+            audio_block_align,
+            audio_sample_rate: audio_sr,
+            samples_sent: Arc::new(AtomicU64::new(0)),
+        };
+
+        let codec_label = match raw_video.sub_type {
+            VideoSettingsSubType::HEVC => "hevc_main",
+            _ => "h264_high",
+        };
+        let encoder_info = Arc::new(Mutex::new(format!("sink_writer:{codec_label}_pending")));
+        let error_notify = Arc::new(AtomicBool::new(false));
+        let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stream_error_notify = Arc::new(AtomicBool::new(false));
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let transcode_result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let transcode_done: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let transcode_thread = thread::spawn({
+            let video_queue = video_queue.clone();
+            let audio_queue = audio_queue.clone();
+            let signal = signal.clone();
+            let warmup = warmup.clone();
+            let counters = counters.clone();
+            let encoder_info = encoder_info.clone();
+            let error_notify = error_notify.clone();
+            let abandoned = abandoned.clone();
+            let cleanup_path = cleanup_path.clone();
+            let transcode_result = transcode_result.clone();
+            let transcode_done = transcode_done.clone();
+            move || {
+                let outcome = run_sink_writer_thread(
+                    raw_video,
+                    raw_audio,
+                    audio_block_align,
+                    &output_path,
+                    &video_queue,
+                    &audio_queue,
+                    &signal,
+                    &warmup,
+                    &counters,
+                    &encoder_info,
+                );
+                // Ensure any waiter polling is_ready() unblocks even if init failed.
+                warmup.mark_ready();
+                match outcome {
+                    Ok(()) => {
+                        *transcode_result.lock() = Some(Ok(()));
+                    }
+                    Err(err) => {
+                        error_notify.store(true, atomic::Ordering::Relaxed);
+                        *transcode_result.lock() = Some(Err(err));
+                    }
+                }
+                if abandoned.load(atomic::Ordering::Relaxed) {
+                    let _ = fs::remove_file(&cleanup_path);
+                }
+                let (lock, cv) = &*transcode_done;
+                *lock.lock() = true;
+                cv.notify_all();
+            }
+        });
+
+        Ok(Self {
+            origin_timestamp: None,
+            last_video_timestamp: None,
+            video_queue,
+            audio_queue,
+            audio_sender,
+            counters,
+            sample_requested: 0,
+            media_stream_source: None,
+            starting: 0,
+            encoder_info,
+            writer_signal: Some(signal),
+            warmup,
+            transcode_thread: Some(transcode_thread),
+            transcode_result,
+            transcode_done,
+            error_notify,
+            stream_error,
+            stream_error_notify,
+            abandoned,
+            is_video_disabled: raw_video.disabled,
+            is_audio_disabled: raw_audio.disabled,
+            target_width,
+            target_height,
+            target_color_format,
+            cached_surface: None,
+        })
+    }
+
+    fn new_transcoder(
+        video_settings: VideoSettingsBuilder,
+        audio_settings: AudioSettingsBuilder,
+        container_settings: ContainerSettingsBuilder,
+        path: &Path,
+    ) -> Result<Self, VideoEncoderError> {
         let cleanup_path = path.to_path_buf();
         let media_encoding_profile = MediaEncodingProfile::new()?;
+        let codec_tag = match video_settings.sub_type {
+            VideoSettingsSubType::H264 | VideoSettingsSubType::H264ES => "h264_high_bt709",
+            VideoSettingsSubType::HEVC | VideoSettingsSubType::HEVCES => "hevc_main_bt709",
+            _ => "other",
+        };
 
         let (video_encoding_properties_cfg, is_video_disabled) = video_settings.build()?;
         media_encoding_profile.SetVideo(&video_encoding_properties_cfg)?;
@@ -1306,6 +1669,7 @@ impl VideoEncoder {
             video_encoding_properties_cfg.Width()?,
             video_encoding_properties_cfg.Height()?,
         )?;
+        apply_bt709_input_tags(&video_encoding_properties);
         let video_stream_descriptor = VideoStreamDescriptor::Create(&video_encoding_properties)?;
 
         // Stream descriptor uses PCM; the profile still encodes to AAC/OPUS/etc.
@@ -1348,8 +1712,8 @@ impl VideoEncoder {
         } else {
             VIDEO_QUEUE_CAPACITY_SMALL
         };
-        let video_queue = Arc::new(VideoQueue::new(video_capacity, counters.clone()));
-        let audio_queue = Arc::new(AudioQueue::new(counters.clone()));
+        let video_queue = Arc::new(VideoQueue::new(video_capacity, counters.clone(), None));
+        let audio_queue = Arc::new(AudioQueue::new(counters.clone(), None));
         let video_consumer = Arc::new(VideoConsumer {
             queue: video_queue.clone(),
             request_lock: Mutex::new(()),
@@ -1385,8 +1749,9 @@ impl VideoEncoder {
         media_transcoder.SetHardwareAccelerationEnabled(true)?;
 
         File::create(path)?;
-        let path = fs::canonicalize(path)?.to_string_lossy()[4..].to_string();
-        let path = Path::new(&path);
+        let path = fs::canonicalize(path)?.to_string_lossy().into_owned();
+        let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+        let path = Path::new(path);
         let path = &HSTRING::from(path.as_os_str().to_os_string());
 
         let file = StorageFile::GetFileFromPathAsync(path)?.join()?;
@@ -1400,6 +1765,7 @@ impl VideoEncoder {
             )?
             .join()?;
 
+        let encoder_info = Arc::new(Mutex::new(format!("transcoder:{codec_tag}")));
         let error_notify = Arc::new(AtomicBool::new(false));
         let abandoned = Arc::new(AtomicBool::new(false));
         let transcode_result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
@@ -1446,8 +1812,11 @@ impl VideoEncoder {
             audio_sender,
             counters,
             sample_requested,
-            media_stream_source,
+            media_stream_source: Some(media_stream_source),
             starting,
+            encoder_info,
+            writer_signal: None,
+            warmup: WarmupSlot::new(true),
             transcode_thread: Some(transcode_thread),
             transcode_result,
             transcode_done,
@@ -1496,6 +1865,11 @@ impl VideoEncoder {
         stream: IRandomAccessStream,
     ) -> Result<Self, VideoEncoderError> {
         let media_encoding_profile = MediaEncodingProfile::new()?;
+        let codec_tag = match video_settings.sub_type {
+            VideoSettingsSubType::H264 | VideoSettingsSubType::H264ES => "h264_high_bt709",
+            VideoSettingsSubType::HEVC | VideoSettingsSubType::HEVCES => "hevc_main_bt709",
+            _ => "other",
+        };
 
         let (video_encoding_properties_cfg, is_video_disabled) = video_settings.build()?;
         media_encoding_profile.SetVideo(&video_encoding_properties_cfg)?;
@@ -1515,6 +1889,7 @@ impl VideoEncoder {
             video_encoding_properties_cfg.Width()?,
             video_encoding_properties_cfg.Height()?,
         )?;
+        apply_bt709_input_tags(&video_encoding_properties);
         let video_stream_descriptor = VideoStreamDescriptor::Create(&video_encoding_properties)?;
 
         let audio_desc_props = AudioEncodingProperties::CreatePcm(
@@ -1554,8 +1929,8 @@ impl VideoEncoder {
         } else {
             VIDEO_QUEUE_CAPACITY_SMALL
         };
-        let video_queue = Arc::new(VideoQueue::new(video_capacity, counters.clone()));
-        let audio_queue = Arc::new(AudioQueue::new(counters.clone()));
+        let video_queue = Arc::new(VideoQueue::new(video_capacity, counters.clone(), None));
+        let audio_queue = Arc::new(AudioQueue::new(counters.clone(), None));
         let video_consumer = Arc::new(VideoConsumer {
             queue: video_queue.clone(),
             request_lock: Mutex::new(()),
@@ -1594,6 +1969,7 @@ impl VideoEncoder {
             .PrepareMediaStreamSourceTranscodeAsync(&media_stream_source, &stream, &media_encoding_profile)?
             .join()?;
 
+        let encoder_info = Arc::new(Mutex::new(format!("transcoder:{codec_tag}")));
         let error_notify = Arc::new(AtomicBool::new(false));
         let abandoned = Arc::new(AtomicBool::new(false));
         let transcode_result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
@@ -1635,8 +2011,11 @@ impl VideoEncoder {
             audio_sender,
             counters,
             sample_requested,
-            media_stream_source,
+            media_stream_source: Some(media_stream_source),
             starting,
+            encoder_info,
+            writer_signal: None,
+            warmup: WarmupSlot::new(true),
             transcode_thread: Some(transcode_thread),
             transcode_result,
             transcode_done,
@@ -1712,6 +2091,37 @@ impl VideoEncoder {
     #[must_use]
     pub fn audio_sender(&self) -> AudioSender {
         self.audio_sender.clone()
+    }
+
+    /// Returns a compact description of the active encoder backend and accepted codec settings
+    /// (e.g. `sink_writer:h264_high_bt709_vbr_gop288_b2_q50_cabac`).
+    #[must_use]
+    pub fn encoder_info(&self) -> String {
+        self.encoder_info.lock().clone()
+    }
+
+    /// Returns `true` once the underlying encoder session has finished initializing and is ready
+    /// to accept real frames without cold-start queue/pool drops. Always `true` for the
+    /// `MediaTranscoder` backend.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.warmup.is_ready()
+    }
+
+    /// Supplies the capture D3D11 device from `frame` so the `IMFSinkWriter` worker thread can
+    /// initialize eagerly (`IMFDXGIDeviceManager`, `MFCreateSinkWriterFromURL`, `ICodecAPI`,
+    /// `BeginWriting`) without leasing a `SurfacePool` slot or anchoring the video timeline.
+    ///
+    /// Safe to call repeatedly while [`Self::is_ready`] is `false`; returns immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns any initialization error recorded by the encoder thread.
+    pub fn warm_up_with_frame(&mut self, frame: &Frame) -> Result<(), VideoEncoderError> {
+        if let Some(signal) = &self.writer_signal {
+            self.warmup.submit_device(frame.device().clone(), signal);
+        }
+        self.check_transcode_error()
     }
 
     /// Anchors the video timeline at `origin` (in the same 100 ns units as the timestamps passed
@@ -1955,8 +2365,10 @@ impl VideoEncoder {
             return Err(VideoEncoderError::TranscodeFailed("Finalize timed out".to_string()));
         }
         // 3) Unhook events; errors here must not discard an already finalized file.
-        let _ = self.media_stream_source.RemoveStarting(self.starting);
-        let _ = self.media_stream_source.RemoveSampleRequested(self.sample_requested);
+        if let Some(mss) = &self.media_stream_source {
+            let _ = mss.RemoveStarting(self.starting);
+            let _ = mss.RemoveSampleRequested(self.sample_requested);
+        }
 
         match self.transcode_result.lock().clone() {
             Some(Ok(())) => match self.stream_error.lock().clone() {
@@ -1980,10 +2392,682 @@ impl Drop for VideoEncoder {
             self.transcode_thread.take();
         }
 
-        let _ = self.media_stream_source.RemoveStarting(self.starting);
-        let _ = self.media_stream_source.RemoveSampleRequested(self.sample_requested);
+        if let Some(mss) = &self.media_stream_source {
+            let _ = mss.RemoveStarting(self.starting);
+            let _ = mss.RemoveSampleRequested(self.sample_requested);
+        }
     }
 }
 
 #[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl Send for VideoEncoder {}
+
+// ---------------------------------------------------------------------------------------------
+// Direct Media Foundation IMFSinkWriter backend (primary path for MP4 H.264/HEVC file output)
+// ---------------------------------------------------------------------------------------------
+
+const GUID_NULL: GUID = GUID::from_u128(0);
+
+#[inline]
+const fn pack_u64(hi: u32, lo: u32) -> u64 {
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[inline]
+fn slot_time_100ns(slot: i64, fps: u32) -> i64 {
+    ((slot as i128) * 10_000_000i128 / (fps.max(1) as i128)) as i64
+}
+
+#[inline]
+fn slot_dur_100ns(slot: i64, fps: u32) -> i64 {
+    slot_time_100ns(slot + 1, fps) - slot_time_100ns(slot, fps)
+}
+
+#[inline]
+fn slot_for_ts(ts_100ns: i64, fps: u32) -> i64 {
+    let fps_i = fps.max(1) as i128;
+    let half = 10_000_000i128 / (2 * fps_i);
+    (((ts_100ns as i128) + half) * fps_i / 10_000_000i128).max(0) as i64
+}
+
+fn variant_u32(value: u32) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        let inner = &mut *v.Anonymous.Anonymous;
+        inner.vt = VT_UI4;
+        inner.Anonymous.ulVal = value;
+    }
+    v
+}
+
+fn variant_bool(value: bool) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        let inner = &mut *v.Anonymous.Anonymous;
+        inner.vt = VT_BOOL;
+        inner.Anonymous.boolVal = VARIANT_BOOL::from(value);
+    }
+    v
+}
+
+fn try_set_codec_u32(api: &ICodecAPI, key: &GUID, value: u32) -> bool {
+    let v = variant_u32(value);
+    unsafe { api.SetValue(key, &v).is_ok() }
+}
+
+fn try_set_codec_bool(api: &ICodecAPI, key: &GUID, value: bool) -> bool {
+    let v = variant_bool(value);
+    unsafe { api.SetValue(key, &v).is_ok() }
+}
+
+struct MfGuard {
+    com_uninit: bool,
+    mf_shutdown: bool,
+}
+
+impl MfGuard {
+    fn init() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let com_uninit = hr.is_ok();
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Err(format!("CoInitializeEx failed: {hr:?}"));
+        }
+        if let Err(err) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) } {
+            if com_uninit {
+                unsafe { CoUninitialize() };
+            }
+            return Err(format!("MFStartup failed: {err}"));
+        }
+        Ok(Self { com_uninit, mf_shutdown: true })
+    }
+}
+
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        if self.mf_shutdown {
+            let _ = unsafe { MFShutdown() };
+        }
+        if self.com_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn build_output_video_type(cfg: RawVideoConfig, with_color_tags: bool, with_chroma_siting: bool) -> windows::core::Result<IMFMediaType> {
+    let mt = unsafe { MFCreateMediaType()? };
+    let is_hevc = matches!(cfg.sub_type, VideoSettingsSubType::HEVC | VideoSettingsSubType::HEVCES);
+    let subtype = if is_hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
+    let profile = if is_hevc { eAVEncH265VProfile_Main_420_8.0 as u32 } else { eAVEncH264VProfile_High.0 as u32 };
+    let fps = cfg.frame_rate.max(1);
+    let gop = fps.saturating_mul(2).clamp(1, 600);
+    unsafe {
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+        mt.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate)?;
+        mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(cfg.width, cfg.height))?;
+        mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+        mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(cfg.pixel_aspect_ratio.0.max(1), cfg.pixel_aspect_ratio.1.max(1)))?;
+        mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+        mt.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, gop)?;
+        if with_color_tags {
+            mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            if with_chroma_siting {
+                mt.SetUINT32(&MF_MT_VIDEO_CHROMA_SITING, MFVideoChromaSubsampling_MPEG2.0 as u32)?;
+            }
+        }
+    }
+    Ok(mt)
+}
+
+fn build_input_video_type(cfg: RawVideoConfig, bottom_up_buffer: bool, with_color_tags: bool) -> windows::core::Result<IMFMediaType> {
+    let mt = unsafe { MFCreateMediaType()? };
+    let fps = cfg.frame_rate.max(1);
+    unsafe {
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_ARGB32)?;
+        mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(cfg.width, cfg.height))?;
+        mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+        mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(cfg.pixel_aspect_ratio.0.max(1), cfg.pixel_aspect_ratio.1.max(1)))?;
+        mt.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        if bottom_up_buffer {
+            let neg_stride = -((cfg.width as i32).saturating_mul(4));
+            mt.SetUINT32(&MF_MT_DEFAULT_STRIDE, neg_stride as u32)?;
+        }
+        if with_color_tags {
+            mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32)?;
+        }
+    }
+    Ok(mt)
+}
+
+struct SinkWriterSession {
+    writer: IMFSinkWriter,
+    video_stream: u32,
+    audio_stream: Option<u32>,
+    _device_manager: Option<IMFDXGIDeviceManager>,
+    d3d_device: Option<ID3D11Device>,
+    d3d_context: Option<ID3D11DeviceContext>,
+    dup_texture: Option<ID3D11Texture2D>,
+    dup_buffer: Option<Vec<u8>>,
+    use_surface: bool,
+}
+
+fn create_sink_writer_session(
+    raw_video: RawVideoConfig,
+    raw_audio: RawAudioConfig,
+    audio_block_align: u32,
+    output_path: &str,
+    init_device: Option<ID3D11Device>,
+    first_surface: Option<&IDirect3DSurface>,
+) -> Result<(SinkWriterSession, String), String> {
+    let is_hevc = matches!(raw_video.sub_type, VideoSettingsSubType::HEVC | VideoSettingsSubType::HEVCES);
+    let fps = raw_video.frame_rate.max(1);
+    let gop = fps.saturating_mul(2).clamp(1, 600);
+    let max_bitrate = ((u64::from(raw_video.bitrate) * 3) / 2).min(u64::from(u32::MAX)) as u32;
+
+    let mut d3d_device: Option<ID3D11Device> = None;
+    let mut d3d_context: Option<ID3D11DeviceContext> = None;
+    let mut device_manager: Option<IMFDXGIDeviceManager> = None;
+
+    let resolved_device = if let Some(dev) = init_device {
+        Some(dev)
+    } else if let Some(surface) = first_surface {
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| format!("DXGI access cast: {e}"))?;
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|e| format!("GetInterface tex: {e}"))?;
+        let device: ID3D11Device = unsafe { texture.GetDevice() }.map_err(|e| format!("tex.GetDevice: {e}"))?;
+        Some(device)
+    } else {
+        None
+    };
+    let use_surface = resolved_device.is_some();
+
+    if let Some(device) = resolved_device {
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        let context = unsafe { device.GetImmediateContext() }.map_err(|e| format!("GetImmediateContext: {e}"))?;
+        let mut reset_token = 0u32;
+        let mut mgr: Option<IMFDXGIDeviceManager> = None;
+        unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr) }
+            .map_err(|e| format!("MFCreateDXGIDeviceManager: {e}"))?;
+        let mgr = mgr.ok_or_else(|| "MFCreateDXGIDeviceManager returned None".to_string())?;
+        unsafe { mgr.ResetDevice(&device, reset_token) }.map_err(|e| format!("ResetDevice: {e}"))?;
+        device_manager = Some(mgr);
+        d3d_device = Some(device);
+        d3d_context = Some(context);
+    }
+
+    let mut attrs: Option<IMFAttributes> = None;
+    unsafe { MFCreateAttributes(&mut attrs, 3) }.map_err(|e| format!("MFCreateAttributes: {e}"))?;
+    let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
+    unsafe {
+        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(|e| format!("HW attr: {e}"))?;
+        if let Some(ref mgr) = device_manager {
+            attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, mgr).map_err(|e| format!("D3D manager attr: {e}"))?;
+        }
+    }
+
+    let url = HSTRING::from(output_path);
+    // Try full BT.709 + chroma siting first; fall back cleanly if a driver rejects a tag.
+    let attempts = [(true, true, true), (true, false, true), (true, false, false), (false, false, false)];
+    let mut last_err = String::new();
+    let mut chosen: Option<(IMFSinkWriter, u32, bool, bool)> = None;
+
+    for (out_color, out_chroma, in_color) in attempts {
+        let writer = match unsafe { MFCreateSinkWriterFromURL(&url, None, &attrs) } {
+            Ok(w) => w,
+            Err(e) => return Err(format!("MFCreateSinkWriterFromURL: {e}")),
+        };
+        let out_mt = match build_output_video_type(raw_video, out_color, out_chroma) {
+            Ok(mt) => mt,
+            Err(e) => {
+                last_err = format!("out_mt: {e}");
+                continue;
+            }
+        };
+        let video_stream = match unsafe { writer.AddStream(&out_mt) } {
+            Ok(idx) => idx,
+            Err(e) => {
+                last_err = format!("AddStream(video): {e}");
+                continue;
+            }
+        };
+        let in_mt = match build_input_video_type(raw_video, !use_surface, in_color) {
+            Ok(mt) => mt,
+            Err(e) => {
+                last_err = format!("in_mt: {e}");
+                continue;
+            }
+        };
+        match unsafe { writer.SetInputMediaType(video_stream, &in_mt, None) } {
+            Ok(()) => {
+                chosen = Some((writer, video_stream, out_color, in_color));
+                break;
+            }
+            Err(e) => {
+                last_err = format!("SetInputMediaType(video color={out_color}/{out_chroma}/{in_color}): {e}");
+            }
+        }
+    }
+
+    let (writer, video_stream, out_color_ok, in_color_ok) = chosen.ok_or(last_err)?;
+
+    let audio_stream = if !raw_audio.disabled {
+        let sr = raw_audio.sample_rate.max(1);
+        let ch = raw_audio.channel_count.max(1);
+        let bps = raw_audio.bit_per_sample.max(8);
+        let out_audio = unsafe { MFCreateMediaType() }.map_err(|e| format!("out_audio MT: {e}"))?;
+        unsafe {
+            out_audio.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| e.to_string())?;
+            out_audio.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).map_err(|e| e.to_string())?;
+            out_audio.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sr).map_err(|e| e.to_string())?;
+            out_audio.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch).map_err(|e| e.to_string())?;
+            out_audio.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bps).map_err(|e| e.to_string())?;
+            out_audio.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, raw_audio.bitrate / 8).map_err(|e| e.to_string())?;
+        }
+        let stream_idx = unsafe { writer.AddStream(&out_audio) }.map_err(|e| format!("AddStream(audio): {e}"))?;
+        let in_audio = unsafe { MFCreateMediaType() }.map_err(|e| format!("in_audio MT: {e}"))?;
+        unsafe {
+            in_audio.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| e.to_string())?;
+            in_audio.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).map_err(|e| e.to_string())?;
+            in_audio.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sr).map_err(|e| e.to_string())?;
+            in_audio.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch).map_err(|e| e.to_string())?;
+            in_audio.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bps).map_err(|e| e.to_string())?;
+            in_audio.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, audio_block_align).map_err(|e| e.to_string())?;
+            in_audio.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sr.saturating_mul(audio_block_align)).map_err(|e| e.to_string())?;
+        }
+        unsafe { writer.SetInputMediaType(stream_idx, &in_audio, None) }
+            .map_err(|e| format!("SetInputMediaType(audio): {e}"))?;
+        Some(stream_idx)
+    } else {
+        None
+    };
+
+    // Configure hardware encoder knobs via ICodecAPI before BeginWriting().
+    let mut flags = Vec::with_capacity(8);
+    flags.push(if is_hevc { "hevc_main" } else { "h264_high" }.to_string());
+    if out_color_ok {
+        flags.push(if in_color_ok { "bt709" } else { "bt709_out" }.to_string());
+    }
+    let mut raw_api = std::ptr::null_mut();
+    if unsafe { writer.GetServiceForStream(video_stream, &GUID_NULL, &ICodecAPI::IID, &mut raw_api) }.is_ok()
+        && !raw_api.is_null()
+    {
+        let api = unsafe { ICodecAPI::from_raw(raw_api) };
+        if try_set_codec_u32(
+            &api,
+            &CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+        ) {
+            flags.push("vbr".to_string());
+            let _ = try_set_codec_u32(&api, &CODECAPI_AVEncCommonMeanBitRate, raw_video.bitrate);
+            let _ = try_set_codec_u32(&api, &CODECAPI_AVEncCommonMaxBitRate, max_bitrate);
+        }
+        if try_set_codec_u32(&api, &CODECAPI_AVEncMPVGOPSize, gop) {
+            flags.push(format!("gop{gop}"));
+        }
+        if try_set_codec_u32(&api, &CODECAPI_AVEncMPVDefaultBPictureCount, 2) {
+            flags.push("b2".to_string());
+        }
+        if try_set_codec_u32(&api, &CODECAPI_AVEncCommonQualityVsSpeed, 50) {
+            flags.push("q50".to_string());
+        }
+        if !is_hevc && try_set_codec_bool(&api, &CODECAPI_AVEncH264CABACEnable, true) {
+            flags.push("cabac".to_string());
+        }
+    }
+
+    unsafe { writer.BeginWriting() }.map_err(|e| format!("BeginWriting: {e}"))?;
+
+    let info = format!("sink_writer:{}", flags.join("_"));
+    Ok((
+        SinkWriterSession {
+            writer,
+            video_stream,
+            audio_stream,
+            _device_manager: device_manager,
+            d3d_device,
+            d3d_context,
+            dup_texture: None,
+            dup_buffer: None,
+            use_surface,
+        },
+        info,
+    ))
+}
+
+fn ensure_dup_texture(
+    device: &ID3D11Device,
+    slot: &mut Option<ID3D11Texture2D>,
+    source: &ID3D11Texture2D,
+) -> Option<ID3D11Texture2D> {
+    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { source.GetDesc(&mut src_desc) };
+    let needs_new = slot.as_ref().is_none_or(|tex| {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut d) };
+        d.Width != src_desc.Width || d.Height != src_desc.Height || d.Format != src_desc.Format
+    });
+    if needs_new {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: src_desc.Width,
+            Height: src_desc.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: src_desc.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe {
+            if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
+                return None;
+            }
+        }
+        *slot = tex;
+    }
+    slot.clone()
+}
+
+fn write_texture_sample(
+    writer: &IMFSinkWriter,
+    stream: u32,
+    texture: &ID3D11Texture2D,
+    time_100ns: i64,
+    dur_100ns: i64,
+) -> Result<(), String> {
+    let buffer: IMFMediaBuffer = unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false) }
+        .map_err(|e| format!("MFCreateDXGISurfaceBuffer: {e}"))?;
+    if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>()
+        && let Ok(len) = unsafe { buf2d.GetContiguousLength() }
+    {
+        let _ = unsafe { buffer.SetCurrentLength(len) };
+    }
+    let sample: IMFSample = unsafe { MFCreateSample() }.map_err(|e| format!("MFCreateSample: {e}"))?;
+    unsafe {
+        sample.AddBuffer(&buffer).map_err(|e| format!("AddBuffer: {e}"))?;
+        sample.SetSampleTime(time_100ns).map_err(|e| format!("SetSampleTime: {e}"))?;
+        sample.SetSampleDuration(dur_100ns).map_err(|e| format!("SetSampleDuration: {e}"))?;
+        writer.WriteSample(stream, &sample).map_err(|e| format!("WriteSample(video): {e}"))?;
+    }
+    Ok(())
+}
+
+fn write_memory_sample(
+    writer: &IMFSinkWriter,
+    stream: u32,
+    bytes: &[u8],
+    time_100ns: i64,
+    dur_100ns: i64,
+) -> Result<(), String> {
+    let len = u32::try_from(bytes.len()).map_err(|_| "Sample too large".to_string())?;
+    let buffer = unsafe { MFCreateMemoryBuffer(len) }.map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        buffer.Lock(&mut ptr, None, None).map_err(|e| format!("buffer.Lock: {e}"))?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        buffer.Unlock().map_err(|e| format!("buffer.Unlock: {e}"))?;
+        buffer.SetCurrentLength(len).map_err(|e| format!("SetCurrentLength: {e}"))?;
+    }
+    let sample = unsafe { MFCreateSample() }.map_err(|e| format!("MFCreateSample: {e}"))?;
+    unsafe {
+        sample.AddBuffer(&buffer).map_err(|e| format!("AddBuffer: {e}"))?;
+        sample.SetSampleTime(time_100ns).map_err(|e| format!("SetSampleTime: {e}"))?;
+        sample.SetSampleDuration(dur_100ns).map_err(|e| format!("SetSampleDuration: {e}"))?;
+        writer.WriteSample(stream, &sample).map_err(|e| format!("WriteSample: {e}"))?;
+    }
+    Ok(())
+}
+
+fn write_video_frame(
+    session: &mut SinkWriterSession,
+    frame: QueuedVideo,
+    next_slot: &mut i64,
+    fps: u32,
+    counters: &EncoderCounters,
+) -> Result<(), String> {
+    let QueuedVideo { payload, timestamp, release, recycler } = frame;
+    let max_dup_gap = i64::from(fps.max(1)).min(60);
+    let raw_slot = slot_for_ts(timestamp.Duration, fps);
+    let target_slot = if *next_slot == 0 {
+        0
+    } else if raw_slot < *next_slot {
+        *next_slot
+    } else {
+        raw_slot
+    };
+
+    // Fill CFR slot gaps using our single reusable GPU/CPU copy (never holding a ref on pooled textures).
+    if target_slot > *next_slot {
+        let gap = (target_slot - *next_slot).min(max_dup_gap);
+        let fill_start = target_slot - gap;
+        let start = if *next_slot < fill_start { fill_start } else { *next_slot };
+        if session.use_surface {
+            if let Some(dup_tex) = session.dup_texture.clone() {
+                for s in start..target_slot {
+                    write_texture_sample(
+                        &session.writer,
+                        session.video_stream,
+                        &dup_tex,
+                        slot_time_100ns(s, fps),
+                        slot_dur_100ns(s, fps),
+                    )?;
+                }
+            }
+        } else if let Some(dup_buf) = session.dup_buffer.as_deref() {
+            for s in start..target_slot {
+                write_memory_sample(
+                    &session.writer,
+                    session.video_stream,
+                    dup_buf,
+                    slot_time_100ns(s, fps),
+                    slot_dur_100ns(s, fps),
+                )?;
+            }
+        }
+    }
+
+    let sample_time = slot_time_100ns(target_slot, fps);
+    let sample_dur = slot_dur_100ns(target_slot, fps);
+
+    match payload {
+        VideoPayload::Surface(surface) => {
+            let access: IDirect3DDxgiInterfaceAccess =
+                surface.0.cast().map_err(|e| format!("DXGI access cast: {e}"))?;
+            let texture: ID3D11Texture2D =
+                unsafe { access.GetInterface() }.map_err(|e| format!("GetInterface tex: {e}"))?;
+            write_texture_sample(&session.writer, session.video_stream, &texture, sample_time, sample_dur)?;
+            if let (Some(dev), Some(ctx)) = (&session.d3d_device, &session.d3d_context)
+                && let Some(dup) = ensure_dup_texture(dev, &mut session.dup_texture, &texture)
+            {
+                unsafe { ctx.CopyResource(&dup, &texture) };
+            }
+            drop(texture);
+            drop(access);
+            drop(surface);
+        }
+        VideoPayload::Buffer(bytes) => {
+            write_memory_sample(&session.writer, session.video_stream, &bytes, sample_time, sample_dur)?;
+            match session.dup_buffer.as_mut() {
+                Some(dup) => {
+                    dup.resize(bytes.len(), 0);
+                    dup.copy_from_slice(&bytes);
+                }
+                None => {
+                    session.dup_buffer = Some(bytes.clone());
+                }
+            }
+            if let Some(recycler) = recycler {
+                recycler(bytes);
+            }
+        }
+    }
+
+    drop(release);
+    *next_slot = target_slot + 1;
+    counters.encoded_frames.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+fn write_audio_chunk(
+    session: &SinkWriterSession,
+    bytes: Vec<u8>,
+    timestamp: TimeSpan,
+    audio_block_align: u32,
+    sample_rate: u32,
+    counters: &EncoderCounters,
+) -> Result<(), String> {
+    let Some(audio_stream) = session.audio_stream else {
+        return Ok(());
+    };
+    let frames = (bytes.len() as u32) / audio_block_align.max(1);
+    let duration_100ns = (i64::from(frames) * 10_000_000i64) / i64::from(sample_rate.max(1));
+    write_memory_sample(&session.writer, audio_stream, &bytes, timestamp.Duration, duration_100ns)?;
+    counters.audio_chunks_sent.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+fn wait_for_signal(signal: &WriterSignal, video_queue: &VideoQueue, audio_queue: &AudioQueue) -> bool {
+    let mut pending = signal.pending.lock();
+    let (v_ts, v_closed) = video_queue.peek_ts();
+    let (a_ts, a_closed) = audio_queue.peek_ts();
+    if v_ts.is_none() && a_ts.is_none() {
+        if v_closed && a_closed {
+            return false;
+        }
+        if !*pending {
+            signal.cv.wait(&mut pending);
+        }
+    }
+    *pending = false;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sink_writer_thread(
+    raw_video: RawVideoConfig,
+    raw_audio: RawAudioConfig,
+    audio_block_align: u32,
+    output_path: &str,
+    video_queue: &VideoQueue,
+    audio_queue: &AudioQueue,
+    signal: &WriterSignal,
+    warmup: &WarmupSlot,
+    counters: &EncoderCounters,
+    encoder_info: &Mutex<String>,
+) -> Result<(), String> {
+    let _mf = MfGuard::init()?;
+    let fps = raw_video.frame_rate.max(1);
+
+    // Wait for either an eager warmup D3D11 device (from warm_up_with_frame) or the first video frame.
+    let mut pending_first_video: Option<QueuedVideo> = None;
+    let init_device: Option<ID3D11Device> = loop {
+        if let Some(dev) = warmup.take_device() {
+            break Some(dev);
+        }
+        if let Some(frame) = video_queue.try_pop() {
+            pending_first_video = Some(frame);
+            break None;
+        }
+        let (_, v_closed) = video_queue.peek_ts();
+        if v_closed {
+            while audio_queue.try_pop().is_some() {}
+            return Ok(());
+        }
+        let mut pending = signal.pending.lock();
+        let has_dev = warmup.device.lock().is_some();
+        let (v_ts, v_closed) = video_queue.peek_ts();
+        if !has_dev && v_ts.is_none() && !v_closed && !*pending {
+            signal.cv.wait(&mut pending);
+        }
+        *pending = false;
+    };
+
+    let first_surface = pending_first_video.as_ref().and_then(|v| match &v.payload {
+        VideoPayload::Surface(surface) => Some(&surface.0),
+        VideoPayload::Buffer(_) => None,
+    });
+    let (mut session, info) = match create_sink_writer_session(
+        raw_video,
+        raw_audio,
+        audio_block_align,
+        output_path,
+        init_device,
+        first_surface,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(frame) = pending_first_video.take() {
+                frame.discard();
+            }
+            return Err(err);
+        }
+    };
+    *encoder_info.lock() = info;
+    warmup.mark_ready();
+
+    let mut next_slot = 0i64;
+    if let Some(first_video) = pending_first_video.take() {
+        write_video_frame(&mut session, first_video, &mut next_slot, fps, counters)?;
+    }
+
+    loop {
+        let (v_ts, v_closed) = video_queue.peek_ts();
+        let (a_ts, a_closed) = audio_queue.peek_ts();
+        match (v_ts, a_ts) {
+            (Some(vt), Some(at)) => {
+                if vt <= at {
+                    if let Some(frame) = video_queue.try_pop() {
+                        write_video_frame(&mut session, frame, &mut next_slot, fps, counters)?;
+                    }
+                } else if let Some((bytes, ts)) = audio_queue.try_pop() {
+                    write_audio_chunk(&session, bytes, ts, audio_block_align, raw_audio.sample_rate, counters)?;
+                }
+            }
+            (Some(_), None) => {
+                if let Some(frame) = video_queue.try_pop() {
+                    write_video_frame(&mut session, frame, &mut next_slot, fps, counters)?;
+                }
+            }
+            (None, Some(_)) => {
+                if let Some((bytes, ts)) = audio_queue.try_pop() {
+                    write_audio_chunk(&session, bytes, ts, audio_block_align, raw_audio.sample_rate, counters)?;
+                }
+            }
+            (None, None) => {
+                if v_closed && a_closed {
+                    break;
+                }
+                if !wait_for_signal(signal, video_queue, audio_queue) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Drain any final audio chunks pushed just before close became visible.
+    while let Some((bytes, ts)) = audio_queue.try_pop() {
+        write_audio_chunk(&session, bytes, ts, audio_block_align, raw_audio.sample_rate, counters)?;
+    }
+
+    // If warmup completed but 0 video frames were ever pushed, skip Finalize cleanly.
+    if next_slot == 0 {
+        return Ok(());
+    }
+
+    unsafe { session.writer.Finalize() }.map_err(|e| format!("SinkWriter::Finalize: {e}"))?;
+    Ok(())
+}
