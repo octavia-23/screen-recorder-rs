@@ -40,6 +40,7 @@ use crate::surface_pool::SurfaceLease;
 
 
 
+const FINALIZE_TIMEOUT: Duration = Duration::from_secs(8);
 const VIDEO_QUEUE_CAPACITY_SMALL: usize = 3;
 const VIDEO_QUEUE_CAPACITY_LARGE: usize = 8;
 const VIDEO_FRAME_LARGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -1055,6 +1056,9 @@ pub struct VideoEncoder {
     transcode_result: Arc<Mutex<Option<Result<(), String>>>>,
     transcode_done: Arc<(Mutex<bool>, Condvar)>,
     error_notify: Arc<AtomicBool>,
+    stream_error: Arc<Mutex<Option<String>>>,
+    stream_error_notify: Arc<AtomicBool>,
+    abandoned: Arc<AtomicBool>,
 
     // Feature toggles
     is_video_disabled: bool,
@@ -1114,6 +1118,19 @@ impl VideoEncoder {
         })
     }
 
+    fn record_stream_error(
+        slot: &Mutex<Option<String>>,
+        notify: &AtomicBool,
+        message: String,
+    ) {
+        let mut guard = slot.lock();
+        if guard.is_none() {
+            *guard = Some(message);
+        }
+        drop(guard);
+        notify.store(true, atomic::Ordering::Relaxed);
+    }
+
     fn attach_sample_requested_handlers(
         media_stream_source: &MediaStreamSource,
         is_video_disabled: bool,
@@ -1122,6 +1139,8 @@ impl VideoEncoder {
         audio: Arc<AudioConsumer>,
         audio_block_align: u32,
         audio_sample_rate: u32,
+        stream_error: Arc<Mutex<Option<String>>>,
+        stream_error_notify: Arc<AtomicBool>,
     ) -> Result<i64, VideoEncoderError> {
         let token = media_stream_source.SampleRequested(&TypedEventHandler::<
             MediaStreamSource,
@@ -1146,6 +1165,8 @@ impl VideoEncoder {
                 } else {
                     let request_clone = request;
                     let audio = audio.clone();
+                    let stream_error = stream_error.clone();
+                    let stream_error_notify = stream_error_notify.clone();
                     ThreadPool::RunWithPriorityAndOptionsAsync(
                         &WorkItemHandler::new(move |_| {
                             let in_flight = audio.counters.audio_in_flight.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1171,8 +1192,13 @@ impl VideoEncoder {
                                 }
                                 Ok(())
                             })();
-                            if outcome.is_err() {
+                            if let Err(err) = &outcome {
                                 let _ = request_clone.SetSample(None);
+                                Self::record_stream_error(
+                                    &stream_error,
+                                    &stream_error_notify,
+                                    format!("audio sample delivery failed: {err}"),
+                                );
                             }
                             deferral.complete();
                             audio.counters.audio_in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -1189,6 +1215,8 @@ impl VideoEncoder {
                 video.counters.video_events.fetch_add(1, Ordering::Relaxed);
                 let request_clone = request;
                 let video = video.clone();
+                let stream_error = stream_error.clone();
+                let stream_error_notify = stream_error_notify.clone();
                 ThreadPool::RunWithPriorityAndOptionsAsync(
                     &WorkItemHandler::new(move |_| {
                         video.counters.video_requests.fetch_add(1, Ordering::Relaxed);
@@ -1226,8 +1254,13 @@ impl VideoEncoder {
                             }
                             Ok(())
                         })();
-                        if outcome.is_err() {
+                        if let Err(err) = &outcome {
                             let _ = request_clone.SetSample(None);
+                            Self::record_stream_error(
+                                &stream_error,
+                                &stream_error_notify,
+                                format!("video sample delivery failed: {err}"),
+                            );
                         }
                         deferral.complete();
                         video.counters.video_in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -1252,6 +1285,7 @@ impl VideoEncoder {
         path: P,
     ) -> Result<Self, VideoEncoderError> {
         let path = path.as_ref();
+        let cleanup_path = path.to_path_buf();
         let media_encoding_profile = MediaEncodingProfile::new()?;
 
         let (video_encoding_properties_cfg, is_video_disabled) = video_settings.build()?;
@@ -1333,6 +1367,8 @@ impl VideoEncoder {
             samples_sent: Arc::new(AtomicU64::new(0)),
         };
 
+        let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stream_error_notify = Arc::new(AtomicBool::new(false));
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
             is_video_disabled,
@@ -1341,6 +1377,8 @@ impl VideoEncoder {
             audio_consumer,
             audio_block_align,
             audio_sr,
+            stream_error.clone(),
+            stream_error_notify.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
@@ -1363,10 +1401,13 @@ impl VideoEncoder {
             .join()?;
 
         let error_notify = Arc::new(AtomicBool::new(false));
+        let abandoned = Arc::new(AtomicBool::new(false));
         let transcode_result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
         let transcode_done: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
         let transcode_thread = thread::spawn({
             let error_notify = error_notify.clone();
+            let abandoned = abandoned.clone();
+            let cleanup_path = cleanup_path.clone();
             let transcode_result = transcode_result.clone();
             let transcode_done = transcode_done.clone();
             move || {
@@ -1384,7 +1425,11 @@ impl VideoEncoder {
                         *transcode_result.lock() = Some(Err(err.to_string()));
                     }
                 }
+                drop(transcode);
                 drop(media_transcoder);
+                if abandoned.load(atomic::Ordering::Relaxed) {
+                    let _ = fs::remove_file(&cleanup_path);
+                }
                 {
                     let (lock, cv) = &*transcode_done;
                     *lock.lock() = true;
@@ -1407,6 +1452,9 @@ impl VideoEncoder {
             transcode_result,
             transcode_done,
             error_notify,
+            stream_error,
+            stream_error_notify,
+            abandoned,
             is_video_disabled,
             is_audio_disabled,
             target_width,
@@ -1525,6 +1573,8 @@ impl VideoEncoder {
             samples_sent: Arc::new(AtomicU64::new(0)),
         };
 
+        let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stream_error_notify = Arc::new(AtomicBool::new(false));
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
             is_video_disabled,
@@ -1533,6 +1583,8 @@ impl VideoEncoder {
             audio_consumer,
             audio_block_align,
             audio_sr,
+            stream_error.clone(),
+            stream_error_notify.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
@@ -1543,6 +1595,7 @@ impl VideoEncoder {
             .join()?;
 
         let error_notify = Arc::new(AtomicBool::new(false));
+        let abandoned = Arc::new(AtomicBool::new(false));
         let transcode_result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
         let transcode_done: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
         let transcode_thread = thread::spawn({
@@ -1564,6 +1617,7 @@ impl VideoEncoder {
                         *transcode_result.lock() = Some(Err(err.to_string()));
                     }
                 }
+                drop(transcode);
                 drop(media_transcoder);
                 {
                     let (lock, cv) = &*transcode_done;
@@ -1587,6 +1641,9 @@ impl VideoEncoder {
             transcode_result,
             transcode_done,
             error_notify,
+            stream_error,
+            stream_error_notify,
+            abandoned,
             is_video_disabled,
             is_audio_disabled,
             target_width,
@@ -1694,6 +1751,14 @@ impl VideoEncoder {
     }
 
     fn check_transcode_error(&mut self) -> Result<(), VideoEncoderError> {
+        if self.stream_error_notify.load(atomic::Ordering::Relaxed) {
+            let message = self
+                .stream_error
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "Sample delivery failed".to_string());
+            return Err(VideoEncoderError::TranscodeFailed(message));
+        }
         if self.error_notify.load(atomic::Ordering::Relaxed) {
             if let Some(thread) = self.transcode_thread.take() {
                 let _ = thread.join();
@@ -1878,12 +1943,14 @@ impl VideoEncoder {
         self.audio_queue.close();
 
         // 2) Wait (bounded) for the transcoder to flush and finalize.
-        let finished = self.wait_for_transcode(Duration::from_secs(10));
+        let finished = self.wait_for_transcode(FINALIZE_TIMEOUT);
         self.counters
             .transcode_finalize_nanos
             .store(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !finished {
-            // Detach the stuck transcode thread so Drop does not block forever.
+            // Detach the stuck transcode thread so Drop does not block forever; the thread
+            // removes the still-locked output file once it eventually releases the stream.
+            self.abandoned.store(true, atomic::Ordering::Relaxed);
             self.transcode_thread.take();
             return Err(VideoEncoderError::TranscodeFailed("Finalize timed out".to_string()));
         }
@@ -1892,7 +1959,10 @@ impl VideoEncoder {
         let _ = self.media_stream_source.RemoveSampleRequested(self.sample_requested);
 
         match self.transcode_result.lock().clone() {
-            Some(Ok(())) => Ok(()),
+            Some(Ok(())) => match self.stream_error.lock().clone() {
+                Some(message) => Err(VideoEncoderError::TranscodeFailed(message)),
+                None => Ok(()),
+            },
             Some(Err(message)) => Err(VideoEncoderError::TranscodeFailed(message)),
             None => Err(VideoEncoderError::TranscodeFailed("Transcode did not complete".to_string())),
         }
@@ -1905,7 +1975,8 @@ impl Drop for VideoEncoder {
         self.video_queue.close();
         self.audio_queue.close();
 
-        if self.transcode_thread.is_some() && !self.wait_for_transcode(Duration::from_secs(10)) {
+        if self.transcode_thread.is_some() && !self.wait_for_transcode(FINALIZE_TIMEOUT) {
+            self.abandoned.store(true, atomic::Ordering::Relaxed);
             self.transcode_thread.take();
         }
 

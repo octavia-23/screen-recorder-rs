@@ -171,42 +171,45 @@ impl<T: GraphicsCaptureApiHandler + Send + 'static, E> CaptureControl<T, E> {
     pub fn stop(mut self) -> Result<(), CaptureControlError<E>> {
         self.halt_handle.store(true, atomic::Ordering::Relaxed);
 
-        if let Some(thread_handle) = self.thread_handle.take() {
-            let handle = thread_handle.as_raw_handle();
-            let handle = HANDLE(handle);
-            let thread_id = unsafe { GetThreadId(handle) };
-
-            if thread_id == 0 {
-                if thread_handle.is_finished() {
-                    join_capture_thread(thread_handle)?;
-                    return Ok(());
-                }
-
-                return Err(CaptureControlError::FailedToPostThreadMessage);
-            }
-
-            loop {
-                match unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default()) } {
-                    Ok(()) => break,
-                    Err(error) => {
-                        if thread_handle.is_finished() {
-                            break;
-                        }
-
-                        if error.code() != windows::core::HRESULT::from_win32(ERROR_INVALID_THREAD_ID.0) {
-                            return Err(CaptureControlError::FailedToPostThreadMessage);
-                        }
-
-                        thread::yield_now();
-                    }
-                }
-            }
-
-            join_capture_thread(thread_handle)?;
-        } else {
+        let Some(thread_handle) = self.thread_handle.take() else {
             return Err(CaptureControlError::ThreadHandleIsTaken);
+        };
+        let handle = thread_handle.as_raw_handle();
+        let handle = HANDLE(handle);
+        let thread_id = unsafe { GetThreadId(handle) };
+
+        if thread_id == 0 {
+            if thread_handle.is_finished() {
+                join_capture_thread(thread_handle)?;
+                return Ok(());
+            }
+
+            // Keep the handle in `self` so `Drop` retries posting WM_QUIT before detaching.
+            self.thread_handle = Some(thread_handle);
+            return Err(CaptureControlError::FailedToPostThreadMessage);
         }
 
+        loop {
+            match unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default()) } {
+                Ok(()) => break,
+                Err(error) => {
+                    if thread_handle.is_finished() {
+                        break;
+                    }
+
+                    if error.code() != windows::core::HRESULT::from_win32(ERROR_INVALID_THREAD_ID.0) {
+                        // Best-effort retry, then hand the handle back to `Drop`.
+                        let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default()) };
+                        self.thread_handle = Some(thread_handle);
+                        return Err(CaptureControlError::FailedToPostThreadMessage);
+                    }
+
+                    thread::yield_now();
+                }
+            }
+        }
+
+        join_capture_thread(thread_handle)?;
         Ok(())
     }
 }
@@ -340,7 +343,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
             d3d_device,
             d3d_device_context,
             settings.item.try_into().map_err(|_| GraphicsCaptureApiError::ItemConvertFailed)?,
-            callback,
+            callback.clone(),
             settings.cursor_capture_settings,
             settings.draw_border_settings,
             settings.secondary_window_settings,
@@ -353,6 +356,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
         )
         .map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
         capture.start_capture().map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
+        callback.lock().on_started();
 
         // Message loop
         run_message_loop()?;
@@ -442,6 +446,7 @@ pub trait GraphicsCaptureApiHandler: Sized {
             .map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
 
             capture.start_capture().map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
+            callback.lock().on_started();
 
             // Send halt handle
             let halt_handle = capture.halt_handle();
@@ -513,6 +518,10 @@ pub trait GraphicsCaptureApiHandler: Sized {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error>;
+
+    /// Optional handler called once the capture session has actually started.
+    #[inline]
+    fn on_started(&mut self) {}
 
     /// Optional handler called when the capture item (usually a window) closes.
     #[inline]

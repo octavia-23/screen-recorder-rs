@@ -8,4 +8,4 @@ fast_image_resize = "6.2.0"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 windows-capture = { path = "vendor/windows-capture" }
-windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_Graphics_Direct3D_Fxc"] }
