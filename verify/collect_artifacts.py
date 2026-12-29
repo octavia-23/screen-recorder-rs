@@ -23,15 +23,12 @@ def copy(src, dst):
 
 def main():
     os.makedirs(ART, exist_ok=True)
-    # scripts + diff
+    # scripts
     sdir = os.path.join(ART, "scripts")
-    for f in ["measure_verify.py", "common.py", "win_ui.py", "run_matrix.py", "verify_orientation.py",
+    for f in ["common.py", "win_ui.py", "run_matrix.py", "verify_orientation.py",
               "verify_behavior.py", "pattern_window.py", "check_matrix.py", "collect_artifacts.py"]:
         copy(os.path.join(HERE, f), os.path.join(sdir, f))
-    p = subprocess.run(["diff", "-u", os.path.join(C.BENCH, "measure.py"), os.path.join(HERE, "measure_verify.py")],
-                       capture_output=True, text=True)
-    with open(os.path.join(sdir, "measure_verify.diff"), "w", encoding="utf-8") as f:
-        f.write(p.stdout)
+    copy(os.path.join(C.BENCH, "measure.py"), os.path.join(sdir, "measure.py"))
 
     # top-level results
     for f in ["matrix.json", "matrix.md", "runs_index.json", "behavior_summary.json", "orientation_summary.json",

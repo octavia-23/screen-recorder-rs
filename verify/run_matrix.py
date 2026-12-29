@@ -1,10 +1,10 @@
-"""Run the v1 performance + feature/quality matrix through verify/measure_verify.py.
+"""Run the v1 performance + feature/quality matrix through bench/measure.py.
 
 Usage:
   python verify/run_matrix.py [--only PREFIX[,PREFIX...]] [--force]
 
 Every run uses the frozen v1 exe, writes results to verify/results/<run>/ and moves its
-recording to C:\\Users\\aksha\\.capy\\work\\recorder-perf\\verify-recordings\\<run>\\.
+recording to `verify/results/work/verify-recordings/<run>/` (override with `RECORDER_VERIFY_WORK`).
 RECORDER_STATS_PATH is set per run so the app's stats JSON lands in the run folder.
 """
 
@@ -129,7 +129,7 @@ def main():
             os.remove(stats_path)
         env = os.environ.copy()
         env["RECORDER_STATS_PATH"] = stats_path
-        cmd = [sys.executable, os.path.join(HERE, "measure_verify.py"),
+        cmd = [sys.executable, os.path.join(C.BENCH, "measure.py"),
                "--exe", C.EXE_V1, "--run", name,
                "--results-dir", C.RESULTS_DIR, "--recordings-dir", C.RECORDINGS_DIR] + extra
         t0 = time.time()

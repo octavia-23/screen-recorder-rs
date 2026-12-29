@@ -1,14 +1,14 @@
 """Recorder bench: run one configured recording session against an exe and write JSON.
 
 Example (primary baseline config):
-  python bench/measure.py --exe C:/Users/aksha/.capy/work/recorder-perf/baseline/ScreenRecorder-baseline.exe \
+  python bench/measure.py --exe ./target/release/screen_recorder.exe \
       --run baseline-01 --duration 20 --resolution 1080p --fps 144 --bitrate 25 --codec H264 \
       --cursor true --system-audio true --microphone false
 
 What it does:
   1. kills any running ScreenRecorder* process, backs up %APPDATA%\\Recorder\\settings.ini,
      writes the requested config (restored from backup at the end, even on failure)
-  2. snapshots C:\\Users\\aksha\\Videos\\Recorder, launches the exe, shows an always-on-top
+  2. snapshots %USERPROFILE%\\Videos\\Recorder, launches the exe, shows an always-on-top
      bench clock window (big ms clock + 32-bit epoch-ms square row with sync + CRC4)
   3. presses F9, waits for the new Recording *.mp4 to appear (capture start), records for
      --duration s, presses F9 again (t_stop), then polls ffprobe every 25 ms until the new file
@@ -19,13 +19,14 @@ What it does:
      extracts the last video frame and decodes the bench clock -> capture_overrun_ms
   6. writes <results-dir>/<run>/result.json (+ raw samples CSV, logs, last frame PNG)
 
-Never touches existing files in C:\\Users\\aksha\\Videos\\Recorder: only the newly created
+Never touches existing files in %USERPROFILE%\\Videos\\Recorder: only the newly created
 Recording *.mp4 is moved out (by name, matched against the pre-launch snapshot).
 """
 
 import argparse
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import shutil
@@ -42,11 +43,11 @@ import clock_decode  # noqa: E402
 import hotkey  # noqa: E402
 import video_probe as vp  # noqa: E402
 
-OUTPUT_DIR = r"C:\Users\aksha\Videos\Recorder"
-SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", r"C:\Users\aksha\AppData\Roaming"), "Recorder", "settings.ini")
+OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "Videos", "Recorder")
+SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Roaming")), "Recorder", "settings.ini")
 DEFAULT_RESULTS_DIR = os.path.join(HERE, "results")
-DEFAULT_RECORDINGS_DIR = r"C:\Users\aksha\.capy\work\recorder-perf\bench-recordings"
-DEFAULT_STRESS_CLIP = r"C:\Users\aksha\.capy\work\recorder-perf\bench-scratch\stress-motion-1080p60-10s.mp4"
+DEFAULT_RECORDINGS_DIR = os.path.join(DEFAULT_RESULTS_DIR, "recordings")
+DEFAULT_STRESS_CLIP = os.path.join(DEFAULT_RESULTS_DIR, "scratch", "stress-motion-1080p60-10s.mp4")
 
 
 def ensure_stress_clip(path):
@@ -344,6 +345,9 @@ def main():
 
         # environment snapshot
         vm = psutil.virtual_memory()
+        with open(cfg["exe"], "rb") as _ef:
+            _sha = hashlib.sha256(_ef.read()).hexdigest()
+        result["exe_sha256"] = _sha
         result["environment"] = {
             "cpu_count": psutil.cpu_count(logical=True),
             "total_ram_gb": round(vm.total / 1073741824.0, 2),
@@ -351,6 +355,7 @@ def main():
             "free_disk_gb_before": round(psutil.disk_usage("C:\\").free / 1073741824.0, 2),
             "python": sys.version.split()[0],
             "exe_size": os.path.getsize(cfg["exe"]),
+            "exe_sha256": _sha,
         }
         if args.snapshot_only:
             result["ok"] = True
@@ -418,12 +423,24 @@ def main():
             # borderless 1920x1080 window at (0,0): covers the whole primary screen without
             # SDL exclusive-fullscreen mode switches. The bench clock stays topmost above it.
             stress_cmd = ["ffplay", "-noborder", "-left", "0", "-top", "0", "-x", "1920", "-y", "1080",
-                          "-loop", "0", "-an", "-loglevel", "error", clip]
+                          "-loop", "0", "-an", "-volume", "0", "-loglevel", "error", clip]
             stress_proc = subprocess.Popen(stress_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             seen = wait_for_window(os.path.basename(clip), timeout=8.0)
-            result["stress"] = {"enabled": True, "clip": clip, "player": " ".join(stress_cmd[:9]),
-                                "window_seen": seen, "pid": stress_proc.pid}
-            log("stress player up (window seen: %s)" % seen)
+            try:
+                actual_cmd = psutil.Process(stress_proc.pid).cmdline()
+            except Exception as e:
+                actual_cmd = []
+                log("warning: could not read stress player cmdline: %s" % e)
+            silent_ok = ("-an" in actual_cmd) and ("-volume" in actual_cmd)
+            if silent_ok:
+                vi = actual_cmd.index("-volume")
+                silent_ok = vi + 1 < len(actual_cmd) and actual_cmd[vi + 1] == "0"
+            result["stress"] = {"enabled": True, "clip": clip, "player": " ".join(stress_cmd[:11]),
+                                "window_seen": seen, "pid": stress_proc.pid,
+                                "cmdline": actual_cmd, "silent_ok": silent_ok}
+            if not silent_ok:
+                raise RuntimeError("stress player is not muted: %s" % actual_cmd)
+            log("stress player up (window seen: %s), cmdline silent_ok=%s: %s" % (seen, silent_ok, " ".join(actual_cmd)))
             time.sleep(0.8)
         else:
             result["stress"] = {"enabled": False}
