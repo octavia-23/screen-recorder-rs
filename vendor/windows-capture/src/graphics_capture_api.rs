@@ -127,6 +127,7 @@ impl GraphicsCaptureApi {
         minimum_update_interval_settings: MinimumUpdateIntervalSettings,
         dirty_region_settings: DirtyRegionSettings,
         color_format: ColorFormat,
+        halt: Arc<AtomicBool>,
         thread_id: u32,
         result: Arc<Mutex<Option<E>>>,
     ) -> Result<Self, Error> {
@@ -182,8 +183,8 @@ impl GraphicsCaptureApi {
         // Create capture session
         let session = frame_pool.CreateCaptureSession(item)?;
 
-        // Indicates if the capture is closed
-        let halt = Arc::new(AtomicBool::new(false));
+        // `halt` is shared with the handler (via `Context::halt_handle`) so external stop paths
+        // can stop frame delivery without locking the handler mutex.
 
         // Set capture session closed event
         let capture_closed_event_token =

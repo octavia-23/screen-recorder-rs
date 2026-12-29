@@ -47,6 +47,9 @@ impl<T> SendDirectX<T> {
 #[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl<T> Send for SendDirectX<T> {}
 
+#[allow(clippy::non_send_fields_in_send_ty)]
+unsafe impl<T> Sync for SendDirectX<T> {}
+
 enum StagingTextureHandle<'a> {
     Owned(StagingTexture),
     Borrowed(&'a mut StagingTexture),

@@ -470,6 +470,7 @@ struct RecorderApp {
     hotkey: Option<Receiver<Hotkey>>,
     hotkey_f9: bool,
     hotkey_f10: bool,
+    pending_stop: bool,
     recent: Vec<RecentFile>,
 }
 
@@ -517,15 +518,15 @@ impl RecorderApp {
             hotkey: Some(hotkeys.receiver),
             hotkey_f9: hotkeys.toggle,
             hotkey_f10: hotkeys.pause,
+            pending_stop: false,
             recent,
         };
 
         cx.spawn(async move |this, cx| {
             let mut signature = (Phase::Idle, 0u64, 0u8, usize::MAX, false);
+            let mut interval = Duration::from_millis(100);
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
+                cx.background_executor().timer(interval).await;
                 let result = this.update(cx, |app, cx| {
                     let mut changed = app.tick(cx);
                     let current = app.signature();
@@ -536,9 +537,11 @@ impl RecorderApp {
                     if changed {
                         cx.notify();
                     }
+                    app.tick_interval()
                 });
-                if result.is_err() {
-                    break;
+                match result {
+                    Ok(next) => interval = next,
+                    Err(_) => break,
                 }
             }
         })
@@ -566,6 +569,20 @@ impl RecorderApp {
             let seconds = (remaining.as_millis() as u64).div_ceil(1000);
             seconds.max(1).min(u8::MAX as u64) as u8
         })
+    }
+
+    fn tick_interval(&self) -> Duration {
+        let active = self.countdown_started.is_some()
+            || self.startup.is_some()
+            || matches!(
+                self.shared.lock().unwrap().phase,
+                Phase::Starting | Phase::Recording | Phase::Stopping
+            );
+        if active {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(100)
+        }
     }
 
     fn signature(&self) -> (Phase, u64, u8, usize, bool) {
@@ -614,8 +631,22 @@ impl RecorderApp {
             if let Some(result) = outcome {
                 self.startup = None;
                 match result {
-                    Ok(control) => self.control = Some(control),
-                    Err(err) => self.shared.lock().unwrap().phase = Phase::Failed(err),
+                    Ok(control) => {
+                        if self.pending_stop {
+                            self.pending_stop = false;
+                            control
+                                .halt_handle()
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            self.shared.lock().unwrap().phase = Phase::Stopping;
+                            recorder::stop_capture(control, self.shared.clone());
+                        } else {
+                            self.control = Some(control);
+                        }
+                    }
+                    Err(err) => {
+                        self.pending_stop = false;
+                        self.shared.lock().unwrap().phase = Phase::Failed(err);
+                    }
                 }
                 changed = true;
             }
@@ -669,6 +700,7 @@ impl RecorderApp {
     }
 
     fn start_recording(&mut self, cx: &mut Context<Self>) {
+        self.pending_stop = false;
         let editable = {
             let shared = self.shared.lock().unwrap();
             matches!(shared.phase, Phase::Idle | Phase::Saved(_) | Phase::Failed(_))
@@ -762,8 +794,16 @@ impl RecorderApp {
 
     fn stop_recording(&mut self, cx: &mut Context<Self>) {
         if let Some(control) = self.control.take() {
+            // Halt capture synchronously on the UI thread before the stop worker runs.
+            control
+                .halt_handle()
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.shared.lock().unwrap().phase = Phase::Stopping;
             recorder::stop_capture(control, self.shared.clone());
+        } else if self.startup.is_some() {
+            // Recording is visible but the startup channel has not delivered the Control yet.
+            self.pending_stop = true;
+            self.shared.lock().unwrap().phase = Phase::Stopping;
         }
         cx.notify();
     }
@@ -772,14 +812,29 @@ impl RecorderApp {
         self.countdown_started = None;
         if let Some(receiver) = self.startup.take() {
             if let Ok(Ok(control)) = receiver.recv_timeout(Duration::from_secs(5)) {
+                control
+                    .halt_handle()
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.pending_stop = false;
                 self.shared.lock().unwrap().phase = Phase::Stopping;
                 recorder::stop_capture_blocking(control, self.shared.clone());
                 return;
             }
+            self.pending_stop = false;
         }
         if let Some(control) = self.control.take() {
             self.shared.lock().unwrap().phase = Phase::Stopping;
             recorder::stop_capture_blocking(control, self.shared.clone());
+            return;
+        }
+        // A stop/finalize started from the Stop button or F9 may still be running on its
+        // worker thread; wait for it so the file is complete before the process exits.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if !matches!(self.shared.lock().unwrap().phase, Phase::Stopping) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
