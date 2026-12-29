@@ -27,7 +27,7 @@ impl Default for Settings {
         Self {
             resolution: "Native".to_string(),
             fps: 60,
-            bitrate: 25,
+            bitrate: 50,
             codec: "H264".to_string(),
             show_cursor: true,
             system_audio: true,
