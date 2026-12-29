@@ -6,10 +6,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio::SystemAudio;
+use crate::gpu_scale::{GpuScaleError, GpuScaler};
 use crate::mic::{Microphone, mix_pcm, resample_to_stereo};
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows_capture::capture::{CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler};
+use windows_capture::d3d11::SendDirectX;
 use windows_capture::encoder::{
     AudioSender, AudioSettingsBuilder, ContainerSettingsBuilder, EncoderCounters, RecycledBuffer,
     VideoEncoder, VideoSettingsBuilder, VideoSettingsSubType,
@@ -27,6 +34,9 @@ pub type HandlerError = Box<dyn Error + Send + Sync>;
 pub type Control = CaptureControl<CaptureHandler, HandlerError>;
 
 const NATIVE_POOL_SLOTS: usize = 8;
+const SCALED_POOL_SLOTS_SMALL: usize = 6;
+const SCALED_POOL_SLOTS_LARGE: usize = 10;
+const LARGE_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RETAINED_BUFFERS: usize = 2;
 const AUDIO_PUMP_INTERVAL: Duration = Duration::from_millis(8);
 const AUDIO_SILENCE_AFTER: Duration = Duration::from_millis(25);
@@ -98,6 +108,8 @@ pub struct Shared {
     paused_total: Duration,
     pause_intervals: Vec<(i64, i64)>,
     paused_at_ticks: Option<i64>,
+    pub(crate) cancel_requested: bool,
+    pub(crate) finalize_done: bool,
 }
 
 impl Shared {
@@ -112,6 +124,8 @@ impl Shared {
             paused_total: Duration::ZERO,
             pause_intervals: Vec::new(),
             paused_at_ticks: None,
+            cancel_requested: false,
+            finalize_done: false,
         }
     }
 
@@ -316,16 +330,144 @@ impl CpuScaler {
     }
 }
 
-/// Scaled-output backend. The CPU CatmullRom path is the default; a GPU scaler
-/// (VideoProcessorBlt into a `SurfacePool` lease, sent via `try_send_surface`) can be added as
-/// another variant without touching the capture or stop logic.
-enum Scaler {
-    Cpu(CpuScaler),
+struct GpuScalerPath {
+    scaler: GpuScaler,
+    format: DXGI_FORMAT,
+    pool: SurfacePool,
+    src_copy: Option<SendDirectX<ID3D11Texture2D>>,
+    use_src_copy: bool,
+}
+
+#[allow(clippy::non_send_fields_in_send_ty)]
+unsafe impl Send for GpuScalerPath {}
+
+impl GpuScalerPath {
+    fn new(frame: &Frame, src_width: u32, src_height: u32, dst_width: u32, dst_height: u32) -> Option<Self> {
+        let format = frame.desc().Format;
+        let scaler =
+            GpuScaler::new(frame.device(), frame.device_context(), src_width, src_height, dst_width, dst_height)
+                .ok()?;
+        let dst_bytes = u64::from(dst_width) * u64::from(dst_height) * 4;
+        let slots = if dst_bytes > LARGE_FRAME_BYTES { SCALED_POOL_SLOTS_LARGE } else { SCALED_POOL_SLOTS_SMALL };
+        let pool = SurfacePool::new(frame.device(), frame.device_context(), dst_width, dst_height, format, slots);
+        Some(Self {
+            scaler,
+            format,
+            pool,
+            src_copy: None,
+            use_src_copy: false,
+        })
+    }
+
+    fn matches(&self, src_width: u32, src_height: u32, dst_width: u32, dst_height: u32, format: DXGI_FORMAT) -> bool {
+        self.scaler.src_size() == (src_width, src_height)
+            && self.scaler.dst_size() == (dst_width, dst_height)
+            && self.format == format
+    }
+
+    fn ensure_src_copy(&mut self, frame: &Frame) -> Result<(), windows::core::Error> {
+        if self.src_copy.is_none() {
+            let (src_width, src_height) = self.scaler.src_size();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: src_width,
+                Height: src_height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: self.format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            unsafe { frame.device().CreateTexture2D(&desc, None, Some(&mut texture))? };
+            let texture =
+                texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
+            self.src_copy = Some(SendDirectX::new(texture));
+        }
+        Ok(())
+    }
+
+    fn send_scaled(
+        &mut self,
+        encoder: &mut VideoEncoder,
+        frame: &Frame,
+        timestamp: i64,
+        halt: &AtomicBool,
+        counters: &EncoderCounters,
+        pool_exhausted_drops: &mut u64,
+    ) -> Result<bool, HandlerError> {
+        if halt.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let Some(lease) = self.pool.acquire() else {
+            *pool_exhausted_drops += 1;
+            counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            return Ok(true);
+        };
+        let context = frame.device_context();
+        let mut source = frame.as_raw_texture();
+        if self.use_src_copy {
+            if self.ensure_src_copy(frame).is_err() {
+                return Ok(false);
+            }
+            let copy = &self.src_copy.as_ref().expect("source copy created above").0;
+            unsafe { context.CopyResource(copy, frame.as_raw_texture()) };
+            source = copy;
+        }
+        match self.scaler.scale(source, lease.texture()) {
+            Ok(()) => {}
+            Err(GpuScaleError::UnusableUsage { .. }) if !self.use_src_copy => {
+                self.use_src_copy = true;
+                if self.ensure_src_copy(frame).is_err() {
+                    return Ok(false);
+                }
+                let copy = &self.src_copy.as_ref().expect("source copy created above").0;
+                unsafe { context.CopyResource(copy, frame.as_raw_texture()) };
+                if self.scaler.scale(copy, lease.texture()).is_err() {
+                    return Ok(false);
+                }
+            }
+            Err(_) => return Ok(false),
+        }
+        unsafe { context.Flush() };
+        if halt.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        encoder.try_send_surface(lease, timestamp)?;
+        Ok(true)
+    }
+}
+
+/// Scaled-output backend: the GPU CatmullRom scaler with a pooled Direct3D surface sample path,
+/// falling back to the CPU CatmullRom path when the GPU scaler cannot initialize or run.
+struct Scaler {
+    cpu: CpuScaler,
+    gpu: Option<GpuScalerPath>,
+    gpu_attempted: bool,
 }
 
 impl Scaler {
     fn new() -> Self {
-        Scaler::Cpu(CpuScaler::new())
+        Self { cpu: CpuScaler::new(), gpu: None, gpu_attempted: false }
+    }
+
+    fn mode(&self) -> &'static str {
+        if self.gpu.is_some() {
+            "gpu"
+        } else if self.gpu_attempted {
+            "cpu_fallback"
+        } else {
+            "cpu"
+        }
+    }
+
+    fn pool_stats(&self) -> (usize, u64) {
+        self.gpu
+            .as_ref()
+            .map(|gpu| (gpu.pool.allocated_slots(), gpu.pool.busy_skips()))
+            .unwrap_or((0, 0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -338,12 +480,35 @@ impl Scaler {
         target_height: u32,
         buffers: &BufferPool,
         halt: &AtomicBool,
+        counters: &EncoderCounters,
+        pool_exhausted_drops: &mut u64,
     ) -> Result<(), HandlerError> {
-        match self {
-            Scaler::Cpu(cpu) => {
-                cpu.send_scaled(encoder, frame, timestamp, target_width, target_height, buffers, halt)
+        let source_width = frame.width();
+        let source_height = frame.height();
+        if source_width == 0 || source_height == 0 || halt.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let format = frame.desc().Format;
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| !gpu.matches(source_width, source_height, target_width, target_height, format))
+        {
+            self.gpu = None;
+            self.gpu_attempted = false;
+        }
+        if self.gpu.is_none() && !self.gpu_attempted {
+            self.gpu_attempted = true;
+            self.gpu = GpuScalerPath::new(frame, source_width, source_height, target_width, target_height);
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            match gpu.send_scaled(encoder, frame, timestamp, halt, counters, pool_exhausted_drops) {
+                Ok(true) => return Ok(()),
+                Ok(false) => self.gpu = None,
+                Err(err) => return Err(err),
             }
         }
+        self.cpu.send_scaled(encoder, frame, timestamp, target_width, target_height, buffers, halt)
     }
 }
 
@@ -465,6 +630,7 @@ pub struct CaptureHandler {
     target_width: u32,
     target_height: u32,
     scaler: Scaler,
+    scaler_mode: &'static str,
     buffers: BufferPool,
     pool: Option<SurfacePool>,
     captured_frames: u64,
@@ -490,6 +656,7 @@ impl CaptureHandler {
         };
         let finalize_started = Instant::now();
         self.stop_audio_pump();
+        let failed_before = matches!(lock_shared(&self.shared).phase, Phase::Failed(_));
         let (final_elapsed, paused) = {
             let shared = lock_shared(&self.shared);
             (shared.elapsed(), shared.paused)
@@ -506,7 +673,7 @@ impl CaptureHandler {
         let encoded_frames = self.counters.encoded_frames.load(Ordering::Relaxed);
         let had_frames = encoded_frames > 0;
         let output = self.output.clone();
-        if !had_frames || result.is_err() {
+        if !had_frames || result.is_err() || failed_before {
             let _ = std::fs::remove_file(&output);
         }
         {
@@ -524,6 +691,7 @@ impl CaptureHandler {
                     }
                 };
             }
+            shared.finalize_done = true;
         }
         self.write_stats(timing, finalize_started, finalize_ended, &output);
     }
@@ -562,13 +730,16 @@ impl CaptureHandler {
             .unwrap_or(0.0);
         let transcode_finalize_ms =
             self.counters.transcode_finalize_nanos.load(Ordering::Relaxed) as f64 / 1_000_000.0;
-        let (pool_slots, pool_skips) = self
+        let (mut pool_slots, mut pool_skips) = self
             .pool
             .as_ref()
             .map(|pool| (pool.allocated_slots(), pool.busy_skips()))
             .unwrap_or((0, 0));
+        let (scaled_slots, scaled_skips) = self.scaler.pool_stats();
+        pool_slots += scaled_slots;
+        pool_skips += scaled_skips;
         let json = format!(
-            "{{\n  \"captured_frames\": {},\n  \"encoded_frames\": {},\n  \"dropped_frames\": {},\n  \"queue_max_depth\": {},\n  \"stop_request_to_capture_joined_ms\": {:.3},\n  \"finalize_ms\": {:.3},\n  \"first_frame_ts\": {},\n  \"last_frame_ts\": {},\n  \"output_path\": \"{}\",\n  \"pool_slots_allocated\": {},\n  \"pool_busy_skips\": {},\n  \"pool_exhausted_drops\": {},\n  \"audio_chunks_sent\": {},\n  \"audio_dropped_bytes\": {},\n  \"capture_joined_to_finalize_start_ms\": {:.3},\n  \"transcode_finalize_ms\": {:.3},\n  \"video_events\": {},\n  \"audio_events\": {},\n  \"video_in_flight_max\": {},\n  \"audio_in_flight_max\": {},\n  \"video_requests\": {}\n}}\n",
+            "{{\n  \"captured_frames\": {},\n  \"encoded_frames\": {},\n  \"dropped_frames\": {},\n  \"queue_max_depth\": {},\n  \"stop_request_to_capture_joined_ms\": {:.3},\n  \"finalize_ms\": {:.3},\n  \"first_frame_ts\": {},\n  \"last_frame_ts\": {},\n  \"output_path\": \"{}\",\n  \"pool_slots_allocated\": {},\n  \"pool_busy_skips\": {},\n  \"pool_exhausted_drops\": {},\n  \"scaler_mode\": \"{}\",\n  \"audio_chunks_sent\": {},\n  \"audio_dropped_bytes\": {},\n  \"capture_joined_to_finalize_start_ms\": {:.3},\n  \"transcode_finalize_ms\": {:.3},\n  \"video_events\": {},\n  \"audio_events\": {},\n  \"video_in_flight_max\": {},\n  \"audio_in_flight_max\": {},\n  \"video_requests\": {}\n}}\n",
             self.captured_frames,
             self.counters.encoded_frames.load(Ordering::Relaxed),
             self.counters.dropped_frames.load(Ordering::Relaxed),
@@ -581,6 +752,7 @@ impl CaptureHandler {
             pool_slots,
             pool_skips,
             self.pool_exhausted_drops,
+            self.scaler_mode,
             self.counters.audio_chunks_sent.load(Ordering::Relaxed),
             self.counters.audio_dropped_bytes.load(Ordering::Relaxed),
             joined_to_finalize_start_ms,
@@ -592,6 +764,24 @@ impl CaptureHandler {
             self.counters.video_requests.load(Ordering::Relaxed),
         );
         let _ = std::fs::write(&path, json);
+    }
+
+    /// Marks a frame-processing failure terminal without clobbering an in-progress stop, then
+    /// stops the audio pump and finalizes/removes any partial output.
+    fn fail_frame(&mut self, message: String) -> HandlerError {
+        let phase = {
+            let mut shared = lock_shared(&self.shared);
+            let phase = shared.phase.clone();
+            if !matches!(phase, Phase::Stopping | Phase::Saved(_) | Phase::Failed(_)) {
+                shared.phase = Phase::Failed(message.clone());
+            }
+            phase
+        };
+        match phase {
+            Phase::Stopping | Phase::Saved(_) | Phase::Failed(_) => self.stop_audio_pump(),
+            _ => self.finish_encoder(None),
+        }
+        Box::new(std::io::Error::other(message))
     }
 
     fn send_frame(
@@ -608,7 +798,7 @@ impl CaptureHandler {
         if source_width == self.target_width && source_height == self.target_height {
             self.send_native_frame(encoder, frame, timestamp)
         } else {
-            self.scaler.send_scaled(
+            let result = self.scaler.send_scaled(
                 encoder,
                 frame,
                 timestamp,
@@ -616,7 +806,11 @@ impl CaptureHandler {
                 self.target_height,
                 &self.buffers,
                 &self.halt,
-            )
+                &self.counters,
+                &mut self.pool_exhausted_drops,
+            );
+            self.scaler_mode = self.scaler.mode();
+            result
         }
     }
 
@@ -654,7 +848,11 @@ impl CaptureHandler {
 
 impl Drop for CaptureHandler {
     fn drop(&mut self) {
-        self.stop_audio_pump();
+        if self.encoder.is_some() {
+            self.finish_encoder(None);
+        } else {
+            self.stop_audio_pump();
+        }
     }
 }
 
@@ -696,6 +894,9 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
 
     fn new(ctx: CaptureContext<Self::Flags>) -> Result<Self, Self::Error> {
         let flags = ctx.flags;
+        if lock_shared(&flags.shared).cancel_requested {
+            return Err(Box::new(std::io::Error::other("Startup cancelled")));
+        }
         let halt = ctx.halt_handle.clone();
         let video = VideoSettingsBuilder::new(flags.width, flags.height)
             .frame_rate(flags.fps)
@@ -725,18 +926,17 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             audio_settings,
             ContainerSettingsBuilder::default(),
             &flags.output,
-        )?;
+        )
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&flags.output);
+        })?;
+        if lock_shared(&flags.shared).cancel_requested {
+            drop(encoder);
+            let _ = std::fs::remove_file(&flags.output);
+            return Err(Box::new(std::io::Error::other("Startup cancelled")));
+        }
         let counters = encoder.counters();
         let audio_sender = encoder.audio_sender();
-
-        {
-            let mut shared = lock_shared(&flags.shared);
-            shared.phase = Phase::Recording;
-            shared.started_at = Some(Instant::now());
-            shared.last_elapsed = Duration::ZERO;
-            shared.output = Some(flags.output.clone());
-            shared.reset_pause_ledger();
-        }
 
         let output_rate = audio_spec.map(|spec| spec.sample_rate).unwrap_or(0);
         let mic_rate = flags.mic.as_ref().map(|mic| mic.spec().sample_rate).unwrap_or(0);
@@ -774,6 +974,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             target_width: flags.width,
             target_height: flags.height,
             scaler: Scaler::new(),
+            scaler_mode: "native",
             buffers: BufferPool::new(),
             pool: None,
             captured_frames: 0,
@@ -786,6 +987,17 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         })
     }
 
+    fn on_started(&mut self) {
+        let mut shared = lock_shared(&self.shared);
+        shared.phase = Phase::Recording;
+        shared.started_at = Some(Instant::now());
+        shared.last_elapsed = Duration::ZERO;
+        shared.output = Some(self.output.clone());
+        shared.reset_pause_ledger();
+        shared.cancel_requested = false;
+        shared.finalize_done = false;
+    }
+
     fn on_frame_arrived(
         &mut self,
         frame: &mut Frame,
@@ -794,7 +1006,14 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         if self.halt.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let raw_timestamp = frame.timestamp()?.Duration;
+        let raw_timestamp = match frame.timestamp() {
+            Ok(ts) => ts.Duration,
+            Err(err) => {
+                let message = err.to_string();
+                let _ = self.fail_frame(message);
+                return Err(err.into());
+            }
+        };
         let (in_pause, paused_overlap) = {
             let shared = lock_shared(&self.shared);
             shared.pause_state_at(raw_timestamp)
@@ -805,8 +1024,9 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         let epoch = match self.video_epoch {
             Some(epoch) => epoch,
             None => {
-                self.video_epoch = Some(raw_timestamp);
-                raw_timestamp
+                let epoch = raw_timestamp.saturating_sub(paused_overlap);
+                self.video_epoch = Some(epoch);
+                epoch
             }
         };
         let mut timestamp = raw_timestamp
@@ -830,11 +1050,13 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             encoder.set_timestamp_origin(0);
         }
         let result = self.send_frame(&mut encoder, frame, timestamp);
-        if let Err(err) = &result {
-            lock_shared(&self.shared).phase = Phase::Failed(err.to_string());
-        }
         self.encoder = Some(encoder);
-        result
+        if let Err(err) = result {
+            let message = err.to_string();
+            let _ = self.fail_frame(message);
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {

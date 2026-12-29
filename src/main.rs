@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod gpu_scale;
 mod mic;
 mod recorder;
 mod settings;
@@ -645,9 +646,25 @@ impl RecorderApp {
                     }
                     Err(err) => {
                         self.pending_stop = false;
-                        self.shared.lock().unwrap().phase = Phase::Failed(err);
+                        let mut shared = self.shared.lock().unwrap();
+                        shared.phase = Phase::Failed(err);
+                        shared.started_at = None;
+                        shared.finalize_done = true;
                     }
                 }
+                changed = true;
+            }
+        }
+
+        if self.control.is_some() {
+            let stale = matches!(
+                self.shared.lock().unwrap().phase,
+                Phase::Idle | Phase::Saved(_) | Phase::Failed(_)
+            );
+            if stale && let Some(control) = self.control.take() {
+                std::thread::spawn(move || {
+                    let _ = control.stop();
+                });
                 changed = true;
             }
         }
@@ -740,6 +757,8 @@ impl RecorderApp {
             shared.started_at = None;
             shared.last_elapsed = Duration::ZERO;
             shared.output = Some(output.clone());
+            shared.cancel_requested = false;
+            shared.finalize_done = false;
         }
 
         let mut notes: Vec<String> = Vec::new();
@@ -810,30 +829,60 @@ impl RecorderApp {
 
     fn finish_before_close(&mut self) {
         self.countdown_started = None;
+        self.shared.lock().unwrap().cancel_requested = true;
         if let Some(receiver) = self.startup.take() {
-            if let Ok(Ok(control)) = receiver.recv_timeout(Duration::from_secs(5)) {
-                control
-                    .halt_handle()
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                self.pending_stop = false;
-                self.shared.lock().unwrap().phase = Phase::Stopping;
-                recorder::stop_capture_blocking(control, self.shared.clone());
-                return;
+            match receiver.recv_timeout(Duration::from_secs(15)) {
+                Ok(Ok(control)) => {
+                    control
+                        .halt_handle()
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.pending_stop = false;
+                    self.shared.lock().unwrap().phase = Phase::Stopping;
+                    recorder::stop_capture_blocking(control, self.shared.clone());
+                    return;
+                }
+                Ok(Err(err)) => {
+                    self.pending_stop = false;
+                    let mut shared = self.shared.lock().unwrap();
+                    shared.phase = Phase::Failed(err);
+                    shared.started_at = None;
+                    shared.finalize_done = true;
+                    return;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Startup thread is still initializing; `cancel_requested` makes it clean up
+                    // as soon as it can, and the bounded wait keeps close responsive.
+                    self.pending_stop = false;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending_stop = false;
+                    let mut shared = self.shared.lock().unwrap();
+                    if !shared.finalize_done {
+                        shared.phase = Phase::Failed("Capture startup stopped unexpectedly.".to_string());
+                        shared.started_at = None;
+                        shared.finalize_done = true;
+                    }
+                    return;
+                }
             }
-            self.pending_stop = false;
         }
         if let Some(control) = self.control.take() {
+            control
+                .halt_handle()
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.shared.lock().unwrap().phase = Phase::Stopping;
             recorder::stop_capture_blocking(control, self.shared.clone());
             return;
         }
         // A stop/finalize started from the Stop button or F9 may still be running on its
-        // worker thread; wait for it so the file is complete before the process exits.
+        // worker thread; wait for the finalize-done latch so the file is complete before exit.
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if !matches!(self.shared.lock().unwrap().phase, Phase::Stopping) {
+            let shared = self.shared.lock().unwrap();
+            if shared.finalize_done || matches!(shared.phase, Phase::Idle | Phase::Saved(_) | Phase::Failed(_)) {
                 break;
             }
+            drop(shared);
             std::thread::sleep(Duration::from_millis(5));
         }
     }
